@@ -13,18 +13,20 @@ import (
 	"time"
 
 	"github.com/ducltdev24/binance-rsi-mfi/internal/binance"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/category"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/indicator"
 )
 
 // Config drives a scan.
 type Config struct {
 	// Market selection.
-	Quote            string   // quote asset, e.g. "USDT"
-	Symbols          []string // explicit pairs; when set, the filters below are skipped
-	MinQuoteVolume   float64  // minimum 24h quote volume
-	TopN             int      // keep only the N most traded pairs (0 = no limit)
-	ExcludeStable    bool     // drop stablecoin/stablecoin pairs such as USDCUSDT
-	ExcludeLeveraged bool     // drop leveraged tokens such as BTCUPUSDT
+	Quote            string              // quote asset, e.g. "USDT"
+	Symbols          []string            // explicit pairs; when set, the filters below are skipped
+	Categories       []category.Category // keep only these sectors (empty = all)
+	MinQuoteVolume   float64             // minimum 24h quote volume
+	TopN             int                 // keep only the N most traded pairs (0 = no limit)
+	ExcludeStable    bool                // drop stablecoin/stablecoin pairs such as USDCUSDT
+	ExcludeLeveraged bool                // drop leveraged tokens such as BTCUPUSDT
 
 	// Data.
 	Intervals  []string
@@ -41,6 +43,7 @@ type Config struct {
 	Workers    int
 	MinConfirm int       // minimum number of intervals that must fire
 	Side       Direction // "" = both
+	Sort       SortMode  // how matches are ordered
 
 	// Cache, if set, persists candles between runs. It is advisory: any error
 	// it returns falls back to a plain Binance call.
@@ -60,12 +63,13 @@ type KlineCache interface {
 
 // Market is a tradable pair plus its 24h stats.
 type Market struct {
-	Symbol      string  `json:"symbol"`
-	Base        string  `json:"base"`
-	Quote       string  `json:"quote"`
-	Price       float64 `json:"price"`
-	ChangePct   float64 `json:"change_pct_24h"`
-	QuoteVolume float64 `json:"quote_volume_24h"`
+	Symbol      string            `json:"symbol"`
+	Base        string            `json:"base"`
+	Quote       string            `json:"quote"`
+	Category    category.Category `json:"category"`
+	Price       float64           `json:"price"`
+	ChangePct   float64           `json:"change_pct_24h"`
+	QuoteVolume float64           `json:"quote_volume_24h"`
 }
 
 // IntervalResult holds the indicator readings for one interval.
@@ -140,12 +144,6 @@ func New(client *binance.Client, cfg Config) (*Scanner, error) {
 	return &Scanner{client: client, cfg: cfg}, nil
 }
 
-var stablecoins = map[string]bool{
-	"USDT": true, "USDC": true, "BUSD": true, "FDUSD": true, "TUSD": true,
-	"DAI": true, "USDP": true, "PAX": true, "UST": true, "USTC": true,
-	"EUR": true, "EURI": true, "GBP": true, "AEUR": true, "USD1": true,
-}
-
 var leveragedSuffixes = []string{"UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT"}
 
 // Markets resolves the list of pairs to scan.
@@ -194,10 +192,14 @@ func (s *Scanner) Markets(ctx context.Context) ([]Market, error) {
 		if si.QuoteAsset != quote || si.Status != "TRADING" || !si.IsSpotTradingAllowed {
 			continue
 		}
-		if s.cfg.ExcludeStable && stablecoins[si.BaseAsset] {
+		cat := category.Of(si.BaseAsset)
+		if s.cfg.ExcludeStable && cat == category.Stablecoin {
 			continue
 		}
 		if s.cfg.ExcludeLeveraged && isLeveraged(si.Symbol) {
+			continue
+		}
+		if !s.wantedCategory(cat) {
 			continue
 		}
 		t, ok := stats[si.Symbol]
@@ -222,10 +224,25 @@ func marketOf(si binance.SymbolInfo, t binance.Ticker24h) Market {
 		Symbol:      si.Symbol,
 		Base:        si.BaseAsset,
 		Quote:       si.QuoteAsset,
+		Category:    category.Of(si.BaseAsset),
 		Price:       t.LastPrice,
 		ChangePct:   t.PriceChangePercent,
 		QuoteVolume: t.QuoteVolume,
 	}
+}
+
+// wantedCategory reports whether cat passes the configured filter. An empty
+// filter accepts everything.
+func (s *Scanner) wantedCategory(cat category.Category) bool {
+	if len(s.cfg.Categories) == 0 {
+		return true
+	}
+	for _, want := range s.cfg.Categories {
+		if want == cat {
+			return true
+		}
+	}
+	return false
 }
 
 func isLeveraged(symbol string) bool {
@@ -300,17 +317,51 @@ func (s *Scanner) Scan(ctx context.Context, markets []Market) ([]Result, error) 
 		matched = append(matched, r)
 	}
 
-	sort.SliceStable(matched, func(i, j int) bool {
-		a, b := matched[i], matched[j]
+	sort.SliceStable(matched, lessFunc(matched, s.cfg.Sort))
+	return matched, nil
+}
+
+// SortMode picks how matched pairs are ordered.
+type SortMode string
+
+const (
+	// SortSignal ranks by how many timeframes agree, then by sector: a
+	// platform coin outranks a memecoin with the same number of hits.
+	SortSignal SortMode = "signal"
+	// SortCategory puts every platform coin above everything else, however
+	// strong the other setups look.
+	SortCategory SortMode = "category"
+)
+
+// ParseSortMode converts a CLI or query value into a SortMode.
+func ParseSortMode(s string) (SortMode, error) {
+	switch SortMode(strings.ToLower(strings.TrimSpace(s))) {
+	case SortSignal, "":
+		return SortSignal, nil
+	case SortCategory:
+		return SortCategory, nil
+	default:
+		return "", fmt.Errorf("unknown sort %q (want signal or category)", s)
+	}
+}
+
+func lessFunc(rs []Result, mode SortMode) func(i, j int) bool {
+	return func(i, j int) bool {
+		a, b := rs[i], rs[j]
+		if mode == SortCategory && a.Category != b.Category {
+			return a.Category.Rank() < b.Category.Rank()
+		}
 		if a.Confirmations != b.Confirmations {
 			return a.Confirmations > b.Confirmations
+		}
+		if ra, rb := a.Category.Rank(), b.Category.Rank(); ra != rb {
+			return ra < rb
 		}
 		if a.Score != b.Score {
 			return a.Score > b.Score
 		}
 		return a.QuoteVolume > b.QuoteVolume
-	})
-	return matched, nil
+	}
 }
 
 func (s *Scanner) analyse(ctx context.Context, m Market) Result {

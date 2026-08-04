@@ -181,11 +181,11 @@ go run ./cmd/scanner -base-url https://data-api.binance.vision
 Binance 2026-08-04 09:12:33 scan  |  RSI(14,wilder) 30/70  MFI(14) 20/80  |  intervals: 15m, 1h, 4h, 1d
 312 pair(s) scanned in 21.4s, 7 matched
 
-#  PAIR       PRICE     24H%    VOL24H   BIAS   HITS  15m RSI/MFI   1h RSI/MFI    4h RSI/MFI    1d RSI/MFI
--  -          -         -       -        -      -     -             -             -             -
-1  ARBUSDT    0.4213    -9.44   88.4M    LONG   3/4   24.8/12.1 L!  27.3/18.9 L!  29.9/22.4 L   41.2/38.0
-2  SUIUSDT    2.8140    -6.10   210.1M   LONG   2/4   28.1/19.3 L!  31.5/17.8 L   44.0/40.2     52.7/49.1
-3  PEPEUSDT   0.00000912 12.30  145.7M   SHORT  2/4   78.9/86.1 S!  72.4/74.0 S   61.0/58.3     55.5/51.2
+#  PAIR       SECTOR    PRICE      24H%    VOL24H   BIAS   HITS  15m RSI/MFI   1h RSI/MFI    4h RSI/MFI    1d RSI/MFI
+-  -          -         -          -       -        -      -     -             -             -             -
+1  ARBUSDT    platform  0.4213     -9.44   88.4M    LONG   3/4   24.8/12.1 L!  27.3/18.9 L!  29.9/22.4 L   41.2/38.0
+2  SUIUSDT    platform  2.8140     -6.10   210.1M   LONG   2/4   28.1/19.3 L!  31.5/17.8 L   44.0/40.2     52.7/49.1
+3  PEPEUSDT   meme      0.00000912 +12.30  145.7M   SHORT  2/4   78.9/86.1 S!  72.4/74.0 S   61.0/58.3     55.5/51.2
 
 Legend: value is RSI/MFI on that interval.
   L  = oversold (long bias)      L! = RSI and MFI both oversold
@@ -194,7 +194,40 @@ Legend: value is RSI/MFI on that interval.
   err = candles could not be fetched
 ```
 
-Kết quả được sắp xếp theo: số khung xác nhận → điểm mạnh tín hiệu → volume 24h.
+Kết quả được sắp xếp theo: số khung xác nhận → nhóm coin → điểm mạnh tín hiệu → volume 24h.
+
+---
+
+## Phân nhóm & ưu tiên coin nền tảng
+
+Mỗi base asset được gán một nhóm; `platform` (L1/L2 — coin nền tảng) đứng đầu thứ tự ưu tiên:
+
+`platform` → `defi` → `infra` → `ai` → `gaming` → `meme` → `stock` → `other` → `stablecoin`
+
+Trong 463 cặp USDT hiện tại: **platform 111**, defi 64, infra 57, stock 55, gaming 51, meme 38, ai 23, chưa phân loại 64.
+
+Hai chế độ ưu tiên qua `-sort`:
+
+| | Thứ tự |
+|---|---|
+| `-sort signal` *(mặc định)* | số khung xác nhận → **nhóm** → độ mạnh → volume |
+| `-sort category` | **nhóm** → số khung xác nhận → độ mạnh → volume |
+
+Nghĩa là mặc định vẫn ưu tiên tín hiệu mạnh, nhưng khi hai cặp cùng số khung xác nhận thì coin nền tảng lên trước. Muốn coin nền tảng luôn nằm trên đầu bất kể tín hiệu thì dùng `-sort category`.
+
+Lọc hẳn theo nhóm bằng `-category` (nhận nhiều giá trị, phân tách bằng dấu phẩy) — cũng làm scan nhanh hơn hẳn vì bớt cặp:
+
+```bash
+docker compose --project-directory D:/MP/binance-rsi-mfi run --rm scanner -category platform -intervals 1h,4h
+```
+
+```bash
+docker compose --project-directory D:/MP/binance-rsi-mfi run --rm scanner -category platform,defi -sort category
+```
+
+Trên web có sẵn hai dropdown **Nhóm coin** và **Ưu tiên**, cùng cột `Nhóm` với badge cho từng dòng.
+
+Bảng phân loại nằm trong [internal/category/category.go](internal/category/category.go), viết tay và cố tình không đoán bừa: coin lạ rơi vào `other` thay vì bị gán sai. Thêm coin mới chỉ cần bổ sung vào slice tương ứng — có test chặn việc một asset bị liệt kê ở hai nhóm.
 
 ---
 
@@ -234,6 +267,8 @@ Mặc định `-closed-only=true`: **bỏ qua cây nến đang chạy**, chỉ t
 |---|---|---|
 | `-quote` | `USDT` | Quote asset cần quét |
 | `-symbols` | | Danh sách cặp cụ thể, bỏ qua bộ lọc thị trường |
+| `-category` | | Lọc theo nhóm: `platform`, `defi`, `infra`, `ai`, `gaming`, `meme`, `stock`, `other` |
+| `-sort` | `signal` | `signal` (tín hiệu trước) hoặc `category` (coin nền tảng trước) |
 | `-intervals` | `15m,1h,4h,1d` | Các khung thời gian |
 | `-klines` | `200` | Số nến tải mỗi khung (tối đa 1000) |
 | `-closed-only` | `true` | Bỏ nến đang hình thành |
@@ -266,6 +301,7 @@ cmd/web/main.go            HTTP server + /api/scan, /api/last, /api/progress
 cmd/web/static/            dashboard: HTML/CSS/JS thuần, nhúng bằng go:embed
 internal/binance/          client REST read-only + rate limiter + retry
 internal/indicator/        RSI (Wilder/SMA) và MFI, trả về full series
+internal/category/         phân nhóm base asset, thứ tự ưu tiên
 internal/scanner/          chọn thị trường, quét song song, chấm điểm tín hiệu
 internal/store/            cache nến + lịch sử quét trên MySQL
 internal/report/           render table / JSON / CSV

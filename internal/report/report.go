@@ -88,7 +88,7 @@ func renderJSON(w io.Writer, results []scanner.Result, meta Meta) error {
 
 func renderCSV(w io.Writer, results []scanner.Result, meta Meta) error {
 	cw := csv.NewWriter(w)
-	header := []string{"symbol", "base", "price", "change_24h_pct", "quote_volume_24h", "bias", "confirmations", "score"}
+	header := []string{"symbol", "base", "category", "price", "change_24h_pct", "quote_volume_24h", "bias", "confirmations", "score"}
 	for _, iv := range meta.Intervals {
 		header = append(header, iv+"_rsi", iv+"_mfi", iv+"_signal")
 	}
@@ -100,6 +100,7 @@ func renderCSV(w io.Writer, results []scanner.Result, meta Meta) error {
 		row := []string{
 			r.Symbol,
 			r.Base,
+			r.Category.String(),
 			strconv.FormatFloat(r.Price, 'f', -1, 64),
 			strconv.FormatFloat(r.ChangePct, 'f', 2, 64),
 			strconv.FormatFloat(r.QuoteVolume, 'f', 0, 64),
@@ -149,7 +150,7 @@ func renderTable(w io.Writer, results []scanner.Result, meta Meta) error {
 	}
 
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	head := []string{"#", "PAIR", "PRICE", "24H%", "VOL24H", "BIAS", "HITS"}
+	head := []string{"#", "PAIR", "SECTOR", "PRICE", "24H%", "VOL24H", "BIAS", "HITS"}
 	for _, iv := range meta.Intervals {
 		head = append(head, iv+" RSI/MFI")
 	}
@@ -160,6 +161,7 @@ func renderTable(w io.Writer, results []scanner.Result, meta Meta) error {
 		row := []string{
 			strconv.Itoa(i + 1),
 			r.Symbol,
+			r.Category.String(),
 			formatPrice(r.Price),
 			fmt.Sprintf("%+.2f", r.ChangePct),
 			formatVolume(r.QuoteVolume),

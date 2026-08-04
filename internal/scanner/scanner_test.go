@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ducltdev24/binance-rsi-mfi/internal/binance"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/category"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/indicator"
 )
 
@@ -222,6 +224,91 @@ func TestScanClassifiesBothSides(t *testing.T) {
 	}
 	if got := rise.TriggeredIntervals(); len(got) != 1 || got[0] != "1h" {
 		t.Errorf("TriggeredIntervals: got %v, want [1h]", got)
+	}
+}
+
+func TestCategoryFilterAndPriority(t *testing.T) {
+	// FALL maps to no known asset, RISE neither; override the symbols so the
+	// fake market has one platform coin and one unclassified coin.
+	cfg := testConfig()
+	sc := newTestScanner(t, cfg)
+	ctx := context.Background()
+
+	markets, err := sc.Markets(ctx)
+	if err != nil {
+		t.Fatalf("Markets: %v", err)
+	}
+	for _, m := range markets {
+		if m.Category != category.Other {
+			t.Errorf("%s: got category %q, want other", m.Symbol, m.Category)
+		}
+	}
+
+	// Filtering to a sector nothing belongs to must fail loudly rather than
+	// silently scanning everything.
+	cfg = testConfig()
+	cfg.Categories = []category.Category{category.Platform}
+	sc = newTestScanner(t, cfg)
+	if _, err := sc.Markets(ctx); err == nil {
+		t.Error("want an error when no pair matches the category filter")
+	}
+}
+
+func TestSortModes(t *testing.T) {
+	platform := Result{
+		Market:        Market{Symbol: "SOLUSDT", Category: category.Platform, QuoteVolume: 10},
+		Confirmations: 2, Score: 2,
+	}
+	meme := Result{
+		Market:        Market{Symbol: "PEPEUSDT", Category: category.Meme, QuoteVolume: 99},
+		Confirmations: 4, Score: 8,
+	}
+	otherPlatform := Result{
+		Market:        Market{Symbol: "ADAUSDT", Category: category.Platform, QuoteVolume: 5},
+		Confirmations: 4, Score: 4,
+	}
+
+	t.Run("signal ranks hits first, sector breaks ties", func(t *testing.T) {
+		rs := []Result{platform, meme, otherPlatform}
+		sortResults(rs, SortSignal)
+		want := []string{"ADAUSDT", "PEPEUSDT", "SOLUSDT"}
+		assertOrder(t, rs, want)
+	})
+
+	t.Run("category puts every platform coin on top", func(t *testing.T) {
+		rs := []Result{meme, platform, otherPlatform}
+		sortResults(rs, SortCategory)
+		want := []string{"ADAUSDT", "SOLUSDT", "PEPEUSDT"}
+		assertOrder(t, rs, want)
+	})
+}
+
+func sortResults(rs []Result, mode SortMode) {
+	sort.SliceStable(rs, lessFunc(rs, mode))
+}
+
+func assertOrder(t *testing.T, rs []Result, want []string) {
+	t.Helper()
+	for i, sym := range want {
+		if rs[i].Symbol != sym {
+			got := make([]string, len(rs))
+			for j, r := range rs {
+				got[j] = r.Symbol
+			}
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+}
+
+func TestParseSortMode(t *testing.T) {
+	for in, want := range map[string]SortMode{"": SortSignal, "signal": SortSignal, "CATEGORY": SortCategory} {
+		got, err := ParseSortMode(in)
+		if err != nil || got != want {
+			t.Errorf("ParseSortMode(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	if _, err := ParseSortMode("volume"); err == nil {
+		t.Error("want an error for an unknown sort mode")
 	}
 }
 

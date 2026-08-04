@@ -33,6 +33,8 @@ function params() {
   const q = new URLSearchParams();
   q.set('intervals', intervals().join(','));
   q.set('side', $('side').value);
+  q.set('sort', $('sort').value);
+  if ($('category').value) q.set('category', $('category').value);
   q.set('min_confirm', $('minConfirm').value);
   q.set('min_volume', $('minVolume').value);
   q.set('top', $('top').value);
@@ -157,9 +159,23 @@ function render() {
   el.table.hidden = false;
 }
 
+// Vietnamese labels for the sector slugs the API returns.
+const CATEGORY_LABELS = {
+  platform: 'Nền tảng',
+  defi: 'DeFi',
+  infra: 'Hạ tầng',
+  ai: 'AI',
+  gaming: 'Gaming',
+  meme: 'Meme',
+  stock: 'Cổ phiếu',
+  stablecoin: 'Stablecoin',
+  other: '—',
+};
+
 const COLUMNS = [
   { key: '_rank', label: '#', sortable: false },
   { key: 'symbol', label: 'Cặp', sortable: true },
+  { key: 'category', label: 'Nhóm', sortable: true },
   { key: 'price', label: 'Giá', sortable: true, num: true },
   { key: 'change_pct_24h', label: '24h %', sortable: true, num: true },
   { key: 'quote_volume_24h', label: 'Vol 24h', sortable: true, num: true },
@@ -219,6 +235,12 @@ function renderBody(results, ivs) {
     link.textContent = r.symbol;
     pair.appendChild(link);
     tr.appendChild(pair);
+
+    // Scans stored before sectors existed have no category field.
+    const cat = r.category || 'other';
+    const sector = document.createElement('td');
+    sector.appendChild(pill(CATEGORY_LABELS[cat] || cat, 'cat cat-' + cat));
+    tr.appendChild(sector);
 
     tr.appendChild(td(formatPrice(r.price), 'num'));
 

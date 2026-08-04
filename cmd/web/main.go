@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/ducltdev24/binance-rsi-mfi/internal/binance"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/category"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/indicator"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/report"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/scanner"
@@ -426,6 +427,20 @@ func (s *server) configFrom(q map[string][]string) (scanner.Config, error) {
 			return cfg, err
 		}
 		cfg.Side = side
+	}
+	if v := get("category"); v != "" {
+		cats, err := category.ParseList(v)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.Categories = cats
+	}
+	if v := get("sort"); v != "" {
+		mode, err := scanner.ParseSortMode(v)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.Sort = mode
 	}
 	if v := get("smoothing"); v != "" {
 		sm, err := indicator.ParseSmoothing(v)

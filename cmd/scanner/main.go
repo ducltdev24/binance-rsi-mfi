@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ducltdev24/binance-rsi-mfi/internal/binance"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/category"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/indicator"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/report"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/scanner"
@@ -43,6 +44,8 @@ type options struct {
 	mfiLow    float64
 	mfiHigh   float64
 
+	categories       string
+	sortBy           string
 	minVolume        float64
 	top              int
 	includeStable    bool
@@ -93,6 +96,8 @@ func run() error {
 	fs.Float64Var(&o.mfiLow, "mfi-low", 20, "MFI oversold level")
 	fs.Float64Var(&o.mfiHigh, "mfi-high", 80, "MFI overbought level")
 
+	fs.StringVar(&o.categories, "category", "", "keep only these sectors, comma separated: platform, defi, infra, ai, gaming, meme, stock, other (empty = all)")
+	fs.StringVar(&o.sortBy, "sort", "signal", "ranking: signal (hits first, sector breaks ties) or category (platform coins first)")
 	fs.Float64Var(&o.minVolume, "min-volume", 0, "minimum 24h quote volume to include a pair (0 = every pair)")
 	fs.IntVar(&o.top, "top", 0, "keep only the N most traded pairs (0 = no limit)")
 	fs.BoolVar(&o.includeStable, "include-stable", false, "include stablecoin pairs such as USDCUSDT")
@@ -197,6 +202,14 @@ func (o options) build() (scanner.Config, report.Format, error) {
 	if err != nil {
 		return cfg, "", err
 	}
+	categories, err := category.ParseList(o.categories)
+	if err != nil {
+		return cfg, "", err
+	}
+	sortMode, err := scanner.ParseSortMode(o.sortBy)
+	if err != nil {
+		return cfg, "", err
+	}
 	intervals := splitList(o.intervals)
 	if len(intervals) == 0 {
 		return cfg, "", errors.New("-intervals must not be empty")
@@ -213,6 +226,7 @@ func (o options) build() (scanner.Config, report.Format, error) {
 	cfg = scanner.Config{
 		Quote:            o.quote,
 		Symbols:          splitList(o.symbols),
+		Categories:       categories,
 		MinQuoteVolume:   o.minVolume,
 		TopN:             o.top,
 		ExcludeStable:    !o.includeStable,
@@ -232,6 +246,7 @@ func (o options) build() (scanner.Config, report.Format, error) {
 		Workers:    o.workers,
 		MinConfirm: o.minConfirm,
 		Side:       side,
+		Sort:       sortMode,
 	}
 	return cfg, format, nil
 }
