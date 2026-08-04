@@ -1,0 +1,5 @@
+bin/
+out/
+*.exe
+.idea/
+.vscode/

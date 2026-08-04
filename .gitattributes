@@ -1,0 +1,3 @@
+# The project is built inside Linux containers, so keep LF everywhere —
+# CRLF in the Dockerfile or in shell snippets breaks the build on checkout.
+* text=auto eol=lf

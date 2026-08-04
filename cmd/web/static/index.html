@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Binance RSI / MFI Scanner</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>📈</text></svg>">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">📈</span>
+    <div>
+      <h1>Binance RSI / MFI Scanner</h1>
+      <p class="sub">Quét cặp <code>*/USDT</code> quá bán &amp; quá mua trên nhiều khung thời gian</p>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <label class="switch">
+      <input type="checkbox" id="autoRefresh">
+      <span>Tự động quét lại</span>
+    </label>
+    <select id="autoInterval" class="mini">
+      <option value="60">1 phút</option>
+      <option value="300" selected>5 phút</option>
+      <option value="900">15 phút</option>
+    </select>
+    <button id="scanBtn" class="primary">Quét ngay</button>
+  </div>
+</header>
+
+<main>
+  <section class="panel controls">
+    <div class="field">
+      <label>Khung thời gian</label>
+      <div class="chips" id="intervals">
+        <label><input type="checkbox" value="5m"><span>5m</span></label>
+        <label><input type="checkbox" value="15m" checked><span>15m</span></label>
+        <label><input type="checkbox" value="1h" checked><span>1h</span></label>
+        <label><input type="checkbox" value="4h" checked><span>4h</span></label>
+        <label><input type="checkbox" value="1d" checked><span>1d</span></label>
+        <label><input type="checkbox" value="1w"><span>1w</span></label>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="side">Hướng</label>
+      <select id="side">
+        <option value="both">Cả hai</option>
+        <option value="long">LONG (quá bán)</option>
+        <option value="short">SHORT (quá mua)</option>
+      </select>
+    </div>
+
+    <div class="field">
+      <label for="minConfirm">Số khung xác nhận tối thiểu</label>
+      <select id="minConfirm">
+        <option value="0">0 — hiện tất cả</option>
+        <option value="1">1</option>
+        <option value="2" selected>2</option>
+        <option value="3">3</option>
+        <option value="4">4</option>
+      </select>
+    </div>
+
+    <div class="field">
+      <label for="minVolume">Volume 24h tối thiểu (USDT)</label>
+      <select id="minVolume">
+        <option value="0">Không lọc</option>
+        <option value="1000000">1M</option>
+        <option value="10000000" selected>10M</option>
+        <option value="50000000">50M</option>
+        <option value="200000000">200M</option>
+      </select>
+    </div>
+
+    <div class="field">
+      <label for="top">Giới hạn top</label>
+      <select id="top">
+        <option value="0" selected>Không giới hạn</option>
+        <option value="50">Top 50</option>
+        <option value="100">Top 100</option>
+        <option value="200">Top 200</option>
+      </select>
+    </div>
+
+    <div class="field grow">
+      <label for="symbols">Chỉ kiểm tra các cặp (bỏ trống = quét cả thị trường)</label>
+      <input id="symbols" type="text" placeholder="BTCUSDT, ETHUSDT, SOLUSDT" autocomplete="off">
+    </div>
+
+    <details class="advanced">
+      <summary>Tuỳ chỉnh chỉ báo</summary>
+      <div class="adv-grid">
+        <div class="field"><label for="rsiPeriod">RSI period</label><input id="rsiPeriod" type="number" value="14" min="2" max="100"></div>
+        <div class="field"><label for="rsiLow">RSI quá bán ≤</label><input id="rsiLow" type="number" value="30" min="1" max="99"></div>
+        <div class="field"><label for="rsiHigh">RSI quá mua ≥</label><input id="rsiHigh" type="number" value="70" min="1" max="99"></div>
+        <div class="field"><label for="mfiPeriod">MFI period</label><input id="mfiPeriod" type="number" value="14" min="2" max="100"></div>
+        <div class="field"><label for="mfiLow">MFI quá bán ≤</label><input id="mfiLow" type="number" value="20" min="1" max="99"></div>
+        <div class="field"><label for="mfiHigh">MFI quá mua ≥</label><input id="mfiHigh" type="number" value="80" min="1" max="99"></div>
+        <div class="field">
+          <label for="smoothing">Làm mượt RSI</label>
+          <select id="smoothing">
+            <option value="wilder">Wilder (TradingView)</option>
+            <option value="sma">SMA</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="closedOnly">Nến</label>
+          <select id="closedOnly">
+            <option value="true">Chỉ nến đã đóng</option>
+            <option value="false">Gồm nến đang chạy</option>
+          </select>
+        </div>
+      </div>
+    </details>
+  </section>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <section class="stats" id="stats" hidden>
+    <div class="stat"><span class="stat-value" id="statScanned">–</span><span class="stat-label">cặp đã quét</span></div>
+    <div class="stat"><span class="stat-value" id="statMatched">–</span><span class="stat-label">cặp khớp</span></div>
+    <div class="stat long"><span class="stat-value" id="statLong">–</span><span class="stat-label">LONG</span></div>
+    <div class="stat short"><span class="stat-value" id="statShort">–</span><span class="stat-label">SHORT</span></div>
+    <div class="stat"><span class="stat-value" id="statElapsed">–</span><span class="stat-label">thời gian quét</span></div>
+    <div class="stat"><span class="stat-value" id="statTime">–</span><span class="stat-label">lúc</span></div>
+  </section>
+
+  <section class="panel table-wrap">
+    <div id="loading" class="loading" hidden>
+      <div class="spinner"></div>
+      <p>Đang tải nến từ Binance… <span id="elapsed">0.0s</span></p>
+      <p class="hint">Quét cả thị trường trên nhiều khung có thể mất 1–2 phút.</p>
+    </div>
+    <div id="empty" class="empty" hidden>Không có cặp nào khớp bộ lọc hiện tại.</div>
+    <table id="table" hidden>
+      <thead><tr id="thead"></tr></thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </section>
+
+  <section class="legend panel">
+    <h2>Chú thích</h2>
+    <ul>
+      <li><span class="pill long strong">L!</span> RSI <em>và</em> MFI cùng quá bán trên khung đó</li>
+      <li><span class="pill long">L</span> chỉ một trong hai chỉ báo quá bán</li>
+      <li><span class="pill short strong">S!</span> RSI <em>và</em> MFI cùng quá mua</li>
+      <li><span class="pill short">S</span> chỉ một trong hai chỉ báo quá mua</li>
+      <li><span class="pill">–</span> trung tính, hoặc hai chỉ báo mâu thuẫn nhau</li>
+    </ul>
+    <p class="disclaimer">Đây là công cụ hiển thị chỉ báo kỹ thuật, không phải lời khuyên đầu tư. RSI/MFI quá bán không đảm bảo giá sẽ tăng — trong xu hướng giảm mạnh chỉ báo có thể nằm vùng quá bán rất lâu.</p>
+  </section>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>

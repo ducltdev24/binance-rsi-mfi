@@ -1,0 +1,292 @@
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+
+const el = {
+  scanBtn: $('scanBtn'),
+  autoRefresh: $('autoRefresh'),
+  autoInterval: $('autoInterval'),
+  banner: $('banner'),
+  stats: $('stats'),
+  loading: $('loading'),
+  elapsed: $('elapsed'),
+  empty: $('empty'),
+  table: $('table'),
+  thead: $('thead'),
+  tbody: $('tbody'),
+};
+
+let state = { data: null, sort: { key: 'confirmations', dir: 'desc' }, busy: false };
+let autoTimer = null;
+let tickTimer = null;
+
+/* ---------- query building ---------- */
+
+function intervals() {
+  return [...document.querySelectorAll('#intervals input:checked')].map((i) => i.value);
+}
+
+function params() {
+  const q = new URLSearchParams();
+  q.set('intervals', intervals().join(','));
+  q.set('side', $('side').value);
+  q.set('min_confirm', $('minConfirm').value);
+  q.set('min_volume', $('minVolume').value);
+  q.set('top', $('top').value);
+  q.set('rsi_period', $('rsiPeriod').value);
+  q.set('mfi_period', $('mfiPeriod').value);
+  q.set('rsi_low', $('rsiLow').value);
+  q.set('rsi_high', $('rsiHigh').value);
+  q.set('mfi_low', $('mfiLow').value);
+  q.set('mfi_high', $('mfiHigh').value);
+  q.set('smoothing', $('smoothing').value);
+  q.set('closed_only', $('closedOnly').value);
+  const symbols = $('symbols').value.trim();
+  if (symbols) q.set('symbols', symbols.toUpperCase());
+  return q;
+}
+
+/* ---------- scanning ---------- */
+
+async function scan() {
+  if (state.busy) return;
+  if (intervals().length === 0) return showError('Chọn ít nhất một khung thời gian.');
+
+  state.busy = true;
+  el.scanBtn.disabled = true;
+  el.scanBtn.textContent = 'Đang quét…';
+  el.banner.hidden = true;
+  el.table.hidden = true;
+  el.empty.hidden = true;
+  el.loading.hidden = false;
+  startTicker();
+
+  try {
+    const res = await fetch('/api/scan?' + params().toString());
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    state.data = body;
+    render();
+  } catch (err) {
+    showError(err.message || String(err));
+  } finally {
+    stopTicker();
+    state.busy = false;
+    el.loading.hidden = true;
+    el.scanBtn.disabled = false;
+    el.scanBtn.textContent = 'Quét ngay';
+  }
+}
+
+function showError(msg) {
+  el.banner.textContent = 'Lỗi: ' + msg;
+  el.banner.hidden = false;
+}
+
+function startTicker() {
+  const t0 = Date.now();
+  el.elapsed.textContent = '0.0s';
+  tickTimer = setInterval(() => {
+    el.elapsed.textContent = ((Date.now() - t0) / 1000).toFixed(1) + 's';
+  }, 100);
+}
+
+function stopTicker() {
+  clearInterval(tickTimer);
+  tickTimer = null;
+}
+
+/* ---------- rendering ---------- */
+
+function render() {
+  const d = state.data;
+  if (!d) return;
+
+  const results = d.results || [];
+  const longs = results.filter((r) => r.bias === 'LONG').length;
+  const shorts = results.filter((r) => r.bias === 'SHORT').length;
+
+  $('statScanned').textContent = d.pairs_scanned;
+  $('statMatched').textContent = results.length;
+  $('statLong').textContent = longs;
+  $('statShort').textContent = shorts;
+  $('statElapsed').textContent = (d.elapsed_ms / 1000).toFixed(1) + 's';
+  $('statTime').textContent = new Date(d.generated_at).toLocaleTimeString('vi-VN');
+  el.stats.hidden = false;
+
+  if (results.length === 0) {
+    el.empty.hidden = false;
+    el.table.hidden = true;
+    return;
+  }
+  el.empty.hidden = true;
+  renderHead(d.intervals);
+  renderBody(sorted(results), d.intervals);
+  el.table.hidden = false;
+}
+
+const COLUMNS = [
+  { key: '_rank', label: '#', sortable: false },
+  { key: 'symbol', label: 'Cặp', sortable: true },
+  { key: 'price', label: 'Giá', sortable: true, num: true },
+  { key: 'change_pct_24h', label: '24h %', sortable: true, num: true },
+  { key: 'quote_volume_24h', label: 'Vol 24h', sortable: true, num: true },
+  { key: 'bias', label: 'Hướng', sortable: true },
+  { key: 'confirmations', label: 'Xác nhận', sortable: true, num: true },
+];
+
+function renderHead(ivs) {
+  el.thead.innerHTML = '';
+  const cells = COLUMNS.map((c) => ({ ...c }));
+  ivs.forEach((iv) => cells.push({ key: 'iv:' + iv, label: iv + ' RSI/MFI', sortable: false }));
+
+  for (const c of cells) {
+    const th = document.createElement('th');
+    th.textContent = c.label;
+    if (c.sortable) {
+      th.classList.add('sortable');
+      if (state.sort.key === c.key) {
+        const arrow = document.createElement('span');
+        arrow.className = 'arrow';
+        arrow.textContent = state.sort.dir === 'desc' ? ' ▼' : ' ▲';
+        th.appendChild(arrow);
+      }
+      th.onclick = () => {
+        state.sort = state.sort.key === c.key
+          ? { key: c.key, dir: state.sort.dir === 'desc' ? 'asc' : 'desc' }
+          : { key: c.key, dir: 'desc' };
+        render();
+      };
+    }
+    el.thead.appendChild(th);
+  }
+}
+
+function sorted(results) {
+  const { key, dir } = state.sort;
+  const mul = dir === 'desc' ? -1 : 1;
+  return [...results].sort((a, b) => {
+    const x = a[key], y = b[key];
+    if (typeof x === 'number' && typeof y === 'number') return (x - y) * mul;
+    return String(x).localeCompare(String(y)) * mul;
+  });
+}
+
+function renderBody(results, ivs) {
+  el.tbody.innerHTML = '';
+
+  results.forEach((r, i) => {
+    const tr = document.createElement('tr');
+    tr.appendChild(td(String(i + 1), 'rank'));
+
+    const pair = td('', 'pair');
+    const link = document.createElement('a');
+    link.href = `https://www.binance.com/en/trade/${r.base}_${r.quote}`;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = r.symbol;
+    pair.appendChild(link);
+    tr.appendChild(pair);
+
+    tr.appendChild(td(formatPrice(r.price), 'num'));
+
+    const chg = td((r.change_pct_24h >= 0 ? '+' : '') + r.change_pct_24h.toFixed(2) + '%', 'num');
+    chg.classList.add(r.change_pct_24h >= 0 ? 'up' : 'down');
+    tr.appendChild(chg);
+
+    tr.appendChild(td(formatVolume(r.quote_volume_24h), 'num'));
+
+    const bias = document.createElement('td');
+    bias.appendChild(pill(r.bias === 'LONG' ? 'LONG' : r.bias === 'SHORT' ? 'SHORT' : '–',
+      r.bias === 'LONG' ? 'long' : r.bias === 'SHORT' ? 'short' : ''));
+    tr.appendChild(bias);
+
+    tr.appendChild(td(`${r.confirmations}/${ivs.length}`, 'num'));
+
+    const byInterval = {};
+    (r.intervals || []).forEach((iv) => { byInterval[iv.interval] = iv; });
+    ivs.forEach((name) => tr.appendChild(signalCell(byInterval[name])));
+
+    el.tbody.appendChild(tr);
+  });
+}
+
+function signalCell(iv) {
+  const cell = document.createElement('td');
+  const box = document.createElement('span');
+  box.className = 'cell';
+
+  if (!iv || iv.error) {
+    box.classList.add('na');
+    box.textContent = iv && iv.error ? 'lỗi' : '–';
+    box.title = (iv && iv.error) || 'không có dữ liệu';
+    cell.appendChild(box);
+    return cell;
+  }
+
+  const dir = iv.signal.direction;
+  if (dir === 'LONG') box.classList.add('long');
+  if (dir === 'SHORT') box.classList.add('short');
+  if (iv.signal.strength >= 2) box.classList.add('strong');
+
+  box.append(iv.rsi.toFixed(1));
+  const sep = document.createElement('span');
+  sep.className = 'sep';
+  sep.textContent = '/';
+  box.appendChild(sep);
+  box.append(iv.mfi.toFixed(1));
+
+  if (dir !== 'NEUTRAL') {
+    const tag = document.createElement('b');
+    tag.textContent = (dir === 'LONG' ? 'L' : 'S') + (iv.signal.strength >= 2 ? '!' : '');
+    box.appendChild(tag);
+  }
+  box.title = `${iv.interval} — RSI ${iv.rsi.toFixed(2)} · MFI ${iv.mfi.toFixed(2)} — ${iv.signal.label}`;
+  cell.appendChild(box);
+  return cell;
+}
+
+function td(text, cls) {
+  const cell = document.createElement('td');
+  if (cls) cell.className = cls;
+  cell.textContent = text;
+  return cell;
+}
+
+function pill(text, cls) {
+  const span = document.createElement('span');
+  span.className = 'pill' + (cls ? ' ' + cls : '');
+  span.textContent = text;
+  return span;
+}
+
+function formatPrice(p) {
+  if (p >= 1000) return p.toFixed(2);
+  if (p >= 1) return p.toFixed(4);
+  if (p >= 0.01) return p.toFixed(5);
+  return p.toFixed(8);
+}
+
+function formatVolume(v) {
+  if (v >= 1e9) return (v / 1e9).toFixed(2) + 'B';
+  if (v >= 1e6) return (v / 1e6).toFixed(1) + 'M';
+  if (v >= 1e3) return (v / 1e3).toFixed(1) + 'K';
+  return String(Math.round(v));
+}
+
+/* ---------- wiring ---------- */
+
+function syncAutoRefresh() {
+  clearInterval(autoTimer);
+  autoTimer = null;
+  if (el.autoRefresh.checked) {
+    autoTimer = setInterval(scan, Number(el.autoInterval.value) * 1000);
+  }
+}
+
+el.scanBtn.addEventListener('click', scan);
+el.autoRefresh.addEventListener('change', syncAutoRefresh);
+el.autoInterval.addEventListener('change', syncAutoRefresh);
+$('symbols').addEventListener('keydown', (e) => { if (e.key === 'Enter') scan(); });
+
+scan();

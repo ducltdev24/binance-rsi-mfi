@@ -1,0 +1,47 @@
+services:
+  # Web dashboard: docker compose up -d web  ->  http://localhost:8088
+  # Change the host port with WEB_PORT=9000 docker compose up -d web
+  web:
+    build: .
+    image: binance-rsi-mfi
+    entrypoint: ["web"]
+    command: ["-addr", ":8080"]
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Ho_Chi_Minh
+    ports:
+      - "${WEB_PORT:-8088}:8080"
+
+  # One-off scan: docker compose run --rm scanner [flags...]
+  scanner:
+    build: .
+    image: binance-rsi-mfi
+    environment:
+      TZ: Asia/Ho_Chi_Minh
+    volumes:
+      # Reports written with -out /out/<file> land in ./out on the host.
+      - ./out:/out
+
+  # Continuous scan every 15 minutes: docker compose up -d watcher
+  watcher:
+    build: .
+    image: binance-rsi-mfi
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Ho_Chi_Minh
+    volumes:
+      - ./out:/out
+    command: ["-watch", "15m", "-min-confirm", "2", "-quiet"]
+
+  # go vet + go test against the mounted source, no image rebuild needed:
+  #   docker compose run --rm test
+  test:
+    image: golang:1.23-alpine
+    working_dir: /src
+    volumes:
+      - .:/src
+      - go-cache:/root/.cache/go-build
+    command: sh -c "go vet ./... && go test ./..."
+
+volumes:
+  go-cache:

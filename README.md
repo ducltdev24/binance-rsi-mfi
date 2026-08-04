@@ -1,0 +1,240 @@
+# binance-rsi-mfi
+
+Quét toàn bộ cặp spot `*/USDT` trên Binance và lọc ra những cặp đang **quá bán / quá mua** theo hai chỉ báo **RSI** và **MFI**, trên nhiều khung thời gian cùng lúc.
+
+Viết bằng Go thuần — **không có dependency ngoài**, không cần API key (chỉ dùng endpoint market data công khai).
+
+---
+
+## Giao diện web
+
+```bash
+docker compose --project-directory D:/MP/binance-rsi-mfi up -d --build web
+```
+
+Mở http://localhost:8088 — chọn khung thời gian, hướng LONG/SHORT, số khung xác nhận, ngưỡng RSI/MFI ngay trên trang; có bật tự động quét lại theo chu kỳ. Đổi cổng bằng `WEB_PORT=9000 docker compose up -d web`.
+
+Dashboard gọi `GET /api/scan`, trả về đúng payload JSON mà `scanner -format json` sinh ra, nên có thể dùng làm API luôn:
+
+```bash
+curl "http://localhost:8088/api/scan?intervals=1h,4h&side=long&min_confirm=2"
+```
+
+Dừng: `docker compose --project-directory D:/MP/binance-rsi-mfi down`
+
+---
+
+## Cách 1 — Docker (không cần cài Go)
+
+Build image (multi-stage, kết quả ~14 MB, chạy bằng user non-root):
+
+```bash
+docker build -t binance-rsi-mfi D:/MP/binance-rsi-mfi
+```
+
+Chạy — mọi flag truyền thẳng sau tên image:
+
+```bash
+docker run --rm binance-rsi-mfi -min-confirm 2
+```
+
+Dùng `docker compose` (đã cấu hình sẵn `TZ` và mount thư mục `./out`):
+
+```bash
+docker compose run --rm scanner -side long -top 100
+```
+
+Xuất file ra host — ghi vào `/out`, file hiện ở `./out` trên máy:
+
+```bash
+docker compose run --rm scanner -format csv -out /out/signals.csv
+```
+
+Chạy nền, quét lại mỗi 15 phút (`docker compose logs -f watcher` để xem, `docker compose down` để dừng):
+
+```bash
+docker compose up -d watcher
+```
+
+Chạy test không cần rebuild image:
+
+```bash
+docker compose run --rm test
+```
+
+Hoặc chạy test ngay trong lúc build image:
+
+```bash
+docker build --target test D:/MP/binance-rsi-mfi
+```
+
+## Cách 2 — Go trực tiếp
+
+Yêu cầu Go 1.21 trở lên.
+
+```bash
+cd D:/MP/binance-rsi-mfi && go run ./cmd/scanner
+```
+
+```bash
+cd D:/MP/binance-rsi-mfi && go build -o bin/scanner.exe ./cmd/scanner
+```
+
+```bash
+cd D:/MP/binance-rsi-mfi && go test ./...
+```
+
+---
+
+## Ví dụ sử dụng
+
+Quét toàn thị trường USDT (volume 24h ≥ 10 triệu USDT), 4 khung `15m/1h/4h/1d`:
+
+```bash
+go run ./cmd/scanner
+```
+
+Chỉ lấy cặp có **ít nhất 2 khung** cùng báo tín hiệu (độ tin cậy cao hơn nhiều):
+
+```bash
+go run ./cmd/scanner -min-confirm 2
+```
+
+Chỉ tìm cơ hội **LONG** (quá bán) trong top 100 cặp thanh khoản cao nhất:
+
+```bash
+go run ./cmd/scanner -side long -top 100
+```
+
+Kiểm tra vài cặp cụ thể (bỏ qua mọi bộ lọc thị trường):
+
+```bash
+go run ./cmd/scanner -symbols BTCUSDT,ETHUSDT,SOLUSDT,SUIUSDT -min-confirm 0
+```
+
+Xuất CSV để mở bằng Excel:
+
+```bash
+go run ./cmd/scanner -format csv -out signals.csv
+```
+
+Chạy liên tục, quét lại mỗi 15 phút (Ctrl+C để dừng):
+
+```bash
+go run ./cmd/scanner -watch 15m -min-confirm 2
+```
+
+Nếu `api.binance.com` bị chặn ở khu vực của bạn, đổi sang host market-data công khai:
+
+```bash
+go run ./cmd/scanner -base-url https://data-api.binance.vision
+```
+
+---
+
+## Kết quả mẫu
+
+```
+Binance 2026-08-04 09:12:33 scan  |  RSI(14,wilder) 30/70  MFI(14) 20/80  |  intervals: 15m, 1h, 4h, 1d
+312 pair(s) scanned in 21.4s, 7 matched
+
+#  PAIR       PRICE     24H%    VOL24H   BIAS   HITS  15m RSI/MFI   1h RSI/MFI    4h RSI/MFI    1d RSI/MFI
+-  -          -         -       -        -      -     -             -             -             -
+1  ARBUSDT    0.4213    -9.44   88.4M    LONG   3/4   24.8/12.1 L!  27.3/18.9 L!  29.9/22.4 L   41.2/38.0
+2  SUIUSDT    2.8140    -6.10   210.1M   LONG   2/4   28.1/19.3 L!  31.5/17.8 L   44.0/40.2     52.7/49.1
+3  PEPEUSDT   0.00000912 12.30  145.7M   SHORT  2/4   78.9/86.1 S!  72.4/74.0 S   61.0/58.3     55.5/51.2
+
+Legend: value is RSI/MFI on that interval.
+  L  = oversold (long bias)      L! = RSI and MFI both oversold
+  S  = overbought (short bias)   S! = RSI and MFI both overbought
+  x  = data unavailable for that interval
+```
+
+Kết quả được sắp xếp theo: số khung xác nhận → điểm mạnh tín hiệu → volume 24h.
+
+---
+
+## Cách chấm điểm
+
+Với mỗi cặp và mỗi khung thời gian:
+
+| Điều kiện | Kết quả | Strength |
+|---|---|---|
+| RSI ≤ 30 **và** MFI ≤ 20 | LONG (quá bán) | 2 |
+| RSI ≥ 70 **và** MFI ≥ 80 | SHORT (quá mua) | 2 |
+| Chỉ một trong hai vượt ngưỡng | LONG / SHORT | 1 |
+| Một chỉ báo quá bán, chỉ báo kia quá mua | NEUTRAL (mâu thuẫn) | 0 |
+| Không vượt ngưỡng nào | NEUTRAL | 0 |
+
+- **`Confirmations` (HITS)** = số khung thời gian cùng chỉ về một hướng.
+- **`Bias`** = hướng chiếm đa số. Nếu số khung LONG và SHORT bằng nhau → NEUTRAL, cặp đó bị loại.
+- `-min-confirm N` yêu cầu tối thiểu N khung xác nhận.
+
+---
+
+## Chi tiết chỉ báo
+
+**RSI** mặc định dùng làm mượt **Wilder (RMA)** — đúng chuẩn gốc và khớp với TradingView. Dùng `-smoothing sma` nếu muốn trung bình trượt đơn giản (nhanh nhạy hơn, hay gặp trong các script pandas).
+
+**MFI** = RSI có trọng số khối lượng, tính trên typical price `(high+low+close)/3`. Nến có typical price không đổi không được tính vào cả dòng tiền dương lẫn âm.
+
+Mặc định `-closed-only=true`: **bỏ qua cây nến đang chạy**, chỉ tính trên nến đã đóng, nên kết quả không nhấp nháy trong phiên. Đặt `-closed-only=false` nếu muốn tín hiệu realtime.
+
+`-klines 200` là số nến tải về mỗi khung. Wilder cần warm-up dài, đừng để dưới ~100 nếu muốn số liệu khớp TradingView.
+
+---
+
+## Toàn bộ flag
+
+| Flag | Mặc định | Ý nghĩa |
+|---|---|---|
+| `-quote` | `USDT` | Quote asset cần quét |
+| `-symbols` | | Danh sách cặp cụ thể, bỏ qua bộ lọc thị trường |
+| `-intervals` | `15m,1h,4h,1d` | Các khung thời gian |
+| `-klines` | `200` | Số nến tải mỗi khung (tối đa 1000) |
+| `-closed-only` | `true` | Bỏ nến đang hình thành |
+| `-rsi-period` / `-mfi-period` | `14` | Chu kỳ chỉ báo |
+| `-smoothing` | `wilder` | `wilder` hoặc `sma` |
+| `-rsi-low` / `-rsi-high` | `30` / `70` | Ngưỡng RSI |
+| `-mfi-low` / `-mfi-high` | `20` / `80` | Ngưỡng MFI |
+| `-min-volume` | `10000000` | Volume 24h tối thiểu (tính bằng quote asset) |
+| `-top` | `0` | Chỉ giữ N cặp thanh khoản cao nhất (0 = không giới hạn) |
+| `-include-stable` | `false` | Cho phép cặp stablecoin (USDCUSDT…) |
+| `-include-leveraged` | `false` | Cho phép token đòn bẩy (BTCUPUSDT…) |
+| `-min-confirm` | `1` | Số khung tối thiểu phải xác nhận |
+| `-side` | `both` | `long`, `short` hoặc `both` |
+| `-workers` | `8` | Số goroutine quét song song |
+| `-rps` | `18` | Giới hạn request/giây tới Binance |
+| `-timeout` | `5m` | Timeout cho một lượt quét |
+| `-format` | `table` | `table`, `json`, `csv` |
+| `-out` | | Ghi ra file thay vì stdout |
+| `-watch` | `0` | Quét lặp lại theo chu kỳ, ví dụ `15m` |
+| `-quiet` | `false` | Ẩn tiến trình |
+
+---
+
+## Cấu trúc project
+
+```
+cmd/scanner/main.go        CLI: flag, vòng lặp watch, ghi output
+cmd/web/main.go            HTTP server + /api/scan (cache 60s, 1 scan/lần)
+cmd/web/static/            dashboard: HTML/CSS/JS thuần, nhúng bằng go:embed
+internal/binance/          client REST read-only + rate limiter + retry
+internal/indicator/        RSI (Wilder/SMA) và MFI, trả về full series
+internal/scanner/          chọn thị trường, quét song song, chấm điểm tín hiệu
+internal/report/           render table / JSON / CSV
+Dockerfile                 3 stage: build -> test -> runtime alpine
+docker-compose.yml         service web / scanner / watcher / test
+```
+
+CLI và web dùng chung engine trong `internal/`; `/api/scan` render bằng chính `report.Render(..., report.JSON, ...)` nên hai bên không bao giờ lệch nhau.
+
+Mỗi package đều có test; `internal/scanner` test chạy trên một fake Binance server (`httptest`) nên `go test ./...` không cần mạng.
+
+---
+
+## Lưu ý
+
+Rate limit: quét ~350 cặp × 4 khung ≈ 1400 request. Với `-rps 18` mất khoảng 80 giây và nằm an toàn trong hạn mức weight của Binance. Tăng `-rps` sẽ nhanh hơn nhưng dễ dính HTTP 429 (client tự động retry với backoff, nhưng 418 nghĩa là IP đã bị ban tạm thời).
+
+Đây là công cụ hiển thị chỉ báo kỹ thuật, **không phải lời khuyên đầu tư**. RSI/MFI quá bán không có nghĩa giá sẽ tăng — trong xu hướng giảm mạnh chỉ báo có thể nằm vùng quá bán rất lâu.

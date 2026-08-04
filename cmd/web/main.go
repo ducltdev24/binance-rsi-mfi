@@ -1,0 +1,341 @@
+// Command web serves a browser dashboard on top of the same scanner engine the
+// CLI uses. The page calls /api/scan, which returns exactly the JSON payload
+// that `scanner -format json` writes.
+package main
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/ducltdev24/binance-rsi-mfi/internal/binance"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/indicator"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/report"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/scanner"
+)
+
+//go:embed static
+var embedded embed.FS
+
+func main() {
+	addr := flag.String("addr", ":8080", "listen address")
+	baseURL := flag.String("base-url", binance.DefaultBaseURL, "Binance REST host")
+	rps := flag.Float64("rps", 18, "max Binance requests per second")
+	workers := flag.Int("workers", 8, "concurrent symbol workers")
+	klines := flag.Int("klines", 200, "candles fetched per interval")
+	cacheTTL := flag.Duration("cache", 60*time.Second, "how long an identical scan is reused")
+	timeout := flag.Duration("timeout", 5*time.Minute, "timeout for a single scan")
+	flag.Parse()
+
+	static, err := fs.Sub(embedded, "static")
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	srv := &server{
+		client:   binance.New(binance.WithBaseURL(*baseURL), binance.WithRequestsPerSecond(*rps)),
+		workers:  *workers,
+		klines:   *klines,
+		timeout:  *timeout,
+		cacheTTL: *cacheTTL,
+		cache:    map[string]cacheEntry{},
+		static:   http.FileServer(http.FS(static)),
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/scan", srv.handleScan)
+	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"status":"ok"}`)
+	})
+	mux.Handle("/", srv.static)
+
+	httpSrv := &http.Server{
+		Addr:              *addr,
+		Handler:           logging(mux),
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      *timeout + 30*time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		log.Printf("dashboard on http://localhost%s", normaliseAddr(*addr))
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Println("shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = httpSrv.Shutdown(shutdownCtx)
+}
+
+type server struct {
+	client  *binance.Client
+	workers int
+	klines  int
+	timeout time.Duration
+	static  http.Handler
+
+	// A scan hits Binance a few hundred times, so only one runs at a time and
+	// an identical request within cacheTTL is served from memory.
+	scanMu   sync.Mutex
+	cacheMu  sync.RWMutex
+	cache    map[string]cacheEntry
+	cacheTTL time.Duration
+}
+
+type cacheEntry struct {
+	body []byte
+	at   time.Time
+}
+
+func (s *server) handleScan(w http.ResponseWriter, r *http.Request) {
+	cfg, err := s.configFrom(r.URL.Query())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+
+	key := r.URL.Query().Encode()
+	if body, at, ok := s.cached(key); ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Cache", "hit")
+		w.Header().Set("X-Cache-Age", strconv.Itoa(int(time.Since(at).Seconds())))
+		_, _ = w.Write(body)
+		return
+	}
+
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
+
+	// Another request may have filled the cache while we waited for the lock.
+	if body, at, ok := s.cached(key); ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Cache", "hit")
+		w.Header().Set("X-Cache-Age", strconv.Itoa(int(time.Since(at).Seconds())))
+		_, _ = w.Write(body)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
+	defer cancel()
+
+	sc, err := scanner.New(s.client, cfg)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+
+	started := time.Now()
+	markets, err := sc.Markets(ctx)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	results, err := sc.Scan(ctx, markets)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+
+	meta := report.Meta{
+		Intervals:  cfg.Intervals,
+		Thresholds: cfg.Thresholds,
+		RSIPeriod:  cfg.RSIPeriod,
+		MFIPeriod:  cfg.MFIPeriod,
+		Smoothing:  cfg.Smoothing.String(),
+		Scanned:    len(markets),
+		StartedAt:  started,
+		Elapsed:    time.Since(started),
+	}
+
+	var buf strings.Builder
+	if err := report.Render(&buf, report.JSON, results, meta); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	body := []byte(buf.String())
+	s.store(key, body)
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Cache", "miss")
+	_, _ = w.Write(body)
+}
+
+func (s *server) cached(key string) ([]byte, time.Time, bool) {
+	s.cacheMu.RLock()
+	defer s.cacheMu.RUnlock()
+	e, ok := s.cache[key]
+	if !ok || time.Since(e.at) > s.cacheTTL {
+		return nil, time.Time{}, false
+	}
+	return e.body, e.at, true
+}
+
+func (s *server) store(key string, body []byte) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	// Drop expired entries so the map cannot grow without bound.
+	for k, e := range s.cache {
+		if time.Since(e.at) > s.cacheTTL {
+			delete(s.cache, k)
+		}
+	}
+	s.cache[key] = cacheEntry{body: body, at: time.Now()}
+}
+
+// configFrom builds a scan config from query parameters, falling back to the
+// same defaults as the CLI.
+func (s *server) configFrom(q map[string][]string) (scanner.Config, error) {
+	get := func(name string) string {
+		if v, ok := q[name]; ok && len(v) > 0 {
+			return strings.TrimSpace(v[0])
+		}
+		return ""
+	}
+
+	cfg := scanner.Config{
+		Quote:            "USDT",
+		MinQuoteVolume:   10_000_000,
+		ExcludeStable:    true,
+		ExcludeLeveraged: true,
+		Intervals:        []string{"15m", "1h", "4h", "1d"},
+		KlineLimit:       s.klines,
+		ClosedOnly:       true,
+		RSIPeriod:        14,
+		MFIPeriod:        14,
+		Smoothing:        indicator.Wilder,
+		Thresholds:       scanner.DefaultThresholds(),
+		Workers:          s.workers,
+		MinConfirm:       1,
+	}
+
+	if v := get("quote"); v != "" {
+		cfg.Quote = strings.ToUpper(v)
+	}
+	if v := get("symbols"); v != "" {
+		cfg.Symbols = splitList(v)
+	}
+	if v := get("intervals"); v != "" {
+		cfg.Intervals = splitList(v)
+		for _, iv := range cfg.Intervals {
+			if !validIntervals[iv] {
+				return cfg, fmt.Errorf("invalid interval %q", iv)
+			}
+		}
+	}
+	if len(cfg.Intervals) == 0 {
+		return cfg, errors.New("at least one interval is required")
+	}
+
+	type numField struct {
+		name string
+		set  func(float64)
+	}
+	for _, f := range []numField{
+		{"min_volume", func(v float64) { cfg.MinQuoteVolume = v }},
+		{"top", func(v float64) { cfg.TopN = int(v) }},
+		{"min_confirm", func(v float64) { cfg.MinConfirm = int(v) }},
+		{"rsi_period", func(v float64) { cfg.RSIPeriod = int(v) }},
+		{"mfi_period", func(v float64) { cfg.MFIPeriod = int(v) }},
+		{"rsi_low", func(v float64) { cfg.Thresholds.RSILow = v }},
+		{"rsi_high", func(v float64) { cfg.Thresholds.RSIHigh = v }},
+		{"mfi_low", func(v float64) { cfg.Thresholds.MFILow = v }},
+		{"mfi_high", func(v float64) { cfg.Thresholds.MFIHigh = v }},
+	} {
+		raw := get(f.name)
+		if raw == "" {
+			continue
+		}
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return cfg, fmt.Errorf("%s: %q is not a number", f.name, raw)
+		}
+		f.set(v)
+	}
+
+	if v := get("side"); v != "" {
+		side, err := scanner.ParseDirection(v)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.Side = side
+	}
+	if v := get("smoothing"); v != "" {
+		sm, err := indicator.ParseSmoothing(v)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.Smoothing = sm
+	}
+	if v := get("closed_only"); v != "" {
+		cfg.ClosedOnly = v == "1" || v == "true"
+	}
+	if v := get("include_stable"); v != "" {
+		cfg.ExcludeStable = !(v == "1" || v == "true")
+	}
+	return cfg, nil
+}
+
+func writeError(w http.ResponseWriter, code int, err error) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	body := struct {
+		Error string `json:"error"`
+	}{err.Error()}
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func logging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
+		next.ServeHTTP(w, r)
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			log.Printf("%s %s %s", r.Method, r.URL.RequestURI(), time.Since(started).Round(time.Millisecond))
+		}
+	})
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func normaliseAddr(addr string) string {
+	if strings.HasPrefix(addr, ":") {
+		return addr
+	}
+	if i := strings.LastIndex(addr, ":"); i >= 0 {
+		return addr[i:]
+	}
+	return ":" + addr
+}
+
+var validIntervals = map[string]bool{
+	"1m": true, "3m": true, "5m": true, "15m": true, "30m": true,
+	"1h": true, "2h": true, "4h": true, "6h": true, "8h": true, "12h": true,
+	"1d": true, "3d": true, "1w": true,
+}

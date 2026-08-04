@@ -1,0 +1,247 @@
+package scanner
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ducltdev24/binance-rsi-mfi/internal/binance"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/indicator"
+)
+
+// fakeBinance serves the three endpoints the scanner uses. FALLUSDT prints a
+// strictly falling series (deeply oversold) and RISEUSDT a rising one.
+func fakeBinance(t *testing.T) *httptest.Server {
+	t.Helper()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v3/exchangeInfo", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, map[string]any{"symbols": []SymbolInfoJSON{
+			{"FALLUSDT", "TRADING", "FALL", "USDT", true},
+			{"RISEUSDT", "TRADING", "RISE", "USDT", true},
+			{"QUIETUSDT", "TRADING", "QUIET", "USDT", true}, // filtered out: low volume
+			{"USDCUSDT", "TRADING", "USDC", "USDT", true},   // filtered out: stablecoin
+			{"HALTUSDT", "BREAK", "HALT", "USDT", true},     // filtered out: not trading
+			{"ETHBTC", "TRADING", "ETH", "BTC", true},       // filtered out: wrong quote
+		}})
+	})
+	mux.HandleFunc("/api/v3/ticker/24hr", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, []map[string]string{
+			{"symbol": "FALLUSDT", "lastPrice": "10", "priceChangePercent": "-8.5", "quoteVolume": "50000000", "volume": "5000000"},
+			{"symbol": "RISEUSDT", "lastPrice": "20", "priceChangePercent": "9.1", "quoteVolume": "90000000", "volume": "4500000"},
+			{"symbol": "QUIETUSDT", "lastPrice": "1", "priceChangePercent": "0.1", "quoteVolume": "1000", "volume": "1000"},
+			{"symbol": "USDCUSDT", "lastPrice": "1", "priceChangePercent": "0", "quoteVolume": "800000000", "volume": "800000000"},
+		})
+	})
+	mux.HandleFunc("/api/v3/klines", func(w http.ResponseWriter, r *http.Request) {
+		symbol := r.URL.Query().Get("symbol")
+		rising := strings.HasPrefix(symbol, "RISE")
+		writeJSON(t, w, buildKlines(60, rising))
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// SymbolInfoJSON mirrors the exchangeInfo field order for the fake server.
+type SymbolInfoJSON struct {
+	Symbol               string `json:"symbol"`
+	Status               string `json:"status"`
+	BaseAsset            string `json:"baseAsset"`
+	QuoteAsset           string `json:"quoteAsset"`
+	IsSpotTradingAllowed bool   `json:"isSpotTradingAllowed"`
+}
+
+func buildKlines(n int, rising bool) [][]any {
+	// All candles closed well in the past so -closed-only keeps them.
+	start := time.Now().Add(-time.Duration(n+2) * time.Hour).UnixMilli()
+	out := make([][]any, 0, n)
+	price := 100.0
+	for i := 0; i < n; i++ {
+		if rising {
+			price += 1
+		} else {
+			price -= 1
+		}
+		openTime := start + int64(i)*3_600_000
+		out = append(out, []any{
+			openTime,
+			fmt.Sprintf("%.4f", price),
+			fmt.Sprintf("%.4f", price+0.5),
+			fmt.Sprintf("%.4f", price-0.5),
+			fmt.Sprintf("%.4f", price),
+			"1000",
+			openTime + 3_599_999,
+			"100000",
+			42,
+			"500", "50000", "0",
+		})
+	}
+	return out
+}
+
+func writeJSON(t *testing.T, w http.ResponseWriter, v any) {
+	t.Helper()
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		t.Errorf("encode response: %v", err)
+	}
+}
+
+func testConfig() Config {
+	return Config{
+		Quote:            "USDT",
+		MinQuoteVolume:   1_000_000,
+		ExcludeStable:    true,
+		ExcludeLeveraged: true,
+		Intervals:        []string{"1h"},
+		KlineLimit:       60,
+		ClosedOnly:       true,
+		RSIPeriod:        14,
+		MFIPeriod:        14,
+		Smoothing:        indicator.Wilder,
+		Thresholds:       DefaultThresholds(),
+		Workers:          4,
+		MinConfirm:       1,
+	}
+}
+
+func newTestScanner(t *testing.T, cfg Config) *Scanner {
+	t.Helper()
+	srv := fakeBinance(t)
+	client := binance.New(binance.WithBaseURL(srv.URL), binance.WithRequestsPerSecond(1000))
+	sc, err := New(client, cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return sc
+}
+
+func TestMarketsFiltering(t *testing.T) {
+	sc := newTestScanner(t, testConfig())
+
+	markets, err := sc.Markets(context.Background())
+	if err != nil {
+		t.Fatalf("Markets: %v", err)
+	}
+	got := make([]string, len(markets))
+	for i, m := range markets {
+		got[i] = m.Symbol
+	}
+	// Sorted by 24h quote volume, descending.
+	want := []string{"RISEUSDT", "FALLUSDT"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestScanClassifiesBothSides(t *testing.T) {
+	sc := newTestScanner(t, testConfig())
+	ctx := context.Background()
+
+	markets, err := sc.Markets(ctx)
+	if err != nil {
+		t.Fatalf("Markets: %v", err)
+	}
+	results, err := sc.Scan(ctx, markets)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("got %d results, want 2", len(results))
+	}
+
+	bySymbol := map[string]Result{}
+	for _, r := range results {
+		bySymbol[r.Symbol] = r
+	}
+
+	fall, ok := bySymbol["FALLUSDT"]
+	if !ok {
+		t.Fatal("FALLUSDT missing from results")
+	}
+	if fall.Bias != Long || fall.Score != 2 {
+		t.Errorf("FALLUSDT: got %s score %d, want LONG score 2", fall.Bias, fall.Score)
+	}
+	if rsi := fall.Intervals[0].RSI; rsi > 5 {
+		t.Errorf("FALLUSDT RSI: got %.2f, want deeply oversold", rsi)
+	}
+
+	rise, ok := bySymbol["RISEUSDT"]
+	if !ok {
+		t.Fatal("RISEUSDT missing from results")
+	}
+	if rise.Bias != Short || rise.Score != 2 {
+		t.Errorf("RISEUSDT: got %s score %d, want SHORT score 2", rise.Bias, rise.Score)
+	}
+	if got := rise.TriggeredIntervals(); len(got) != 1 || got[0] != "1h" {
+		t.Errorf("TriggeredIntervals: got %v, want [1h]", got)
+	}
+}
+
+func TestScanSideFilter(t *testing.T) {
+	cfg := testConfig()
+	cfg.Side = Long
+	sc := newTestScanner(t, cfg)
+	ctx := context.Background()
+
+	markets, err := sc.Markets(ctx)
+	if err != nil {
+		t.Fatalf("Markets: %v", err)
+	}
+	results, err := sc.Scan(ctx, markets)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(results) != 1 || results[0].Symbol != "FALLUSDT" {
+		t.Fatalf("got %+v, want only FALLUSDT", results)
+	}
+}
+
+func TestExplicitSymbols(t *testing.T) {
+	cfg := testConfig()
+	cfg.Symbols = []string{"riseusdt"} // case-insensitive, ignores volume filters
+	sc := newTestScanner(t, cfg)
+
+	markets, err := sc.Markets(context.Background())
+	if err != nil {
+		t.Fatalf("Markets: %v", err)
+	}
+	if len(markets) != 1 || markets[0].Symbol != "RISEUSDT" {
+		t.Fatalf("got %+v, want [RISEUSDT]", markets)
+	}
+
+	cfg.Symbols = []string{"NOPEUSDT"}
+	sc = newTestScanner(t, cfg)
+	if _, err := sc.Markets(context.Background()); err == nil {
+		t.Error("want error for an unknown symbol")
+	}
+}
+
+func TestNewRejectsBadConfig(t *testing.T) {
+	client := binance.New()
+
+	cfg := testConfig()
+	cfg.KlineLimit = 5 // below rsi/mfi warm-up
+	if _, err := New(client, cfg); err == nil {
+		t.Error("want error when klines is too small for the periods")
+	}
+
+	cfg = testConfig()
+	cfg.Intervals = nil
+	if _, err := New(client, cfg); err == nil {
+		t.Error("want error when no interval is given")
+	}
+
+	cfg = testConfig()
+	cfg.Thresholds.RSILow = 90
+	if _, err := New(client, cfg); err == nil {
+		t.Error("want error for inverted RSI thresholds")
+	}
+}
