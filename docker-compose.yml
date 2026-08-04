@@ -1,4 +1,30 @@
+x-mysql-env: &mysql-env
+  TZ: Asia/Ho_Chi_Minh
+  # Local development credentials; change them before exposing this anywhere.
+  MYSQL_DSN: "scanner:scanner@tcp(mysql:3306)/scanner?parseTime=true&charset=utf8mb4&loc=UTC"
+
 services:
+  # Candle cache and scan history. Not published on a host port — only the
+  # other services on this network reach it. Add a `ports:` entry if you want
+  # to inspect it with a GUI client.
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: scanner
+      MYSQL_USER: scanner
+      MYSQL_PASSWORD: scanner
+    command: ["--default-authentication-plugin=caching_sha2_password"]
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uscanner", "-pscanner"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
   # Web dashboard: docker compose up -d web  ->  http://localhost:8088
   # Change the host port with WEB_PORT=9000 docker compose up -d web
   web:
@@ -7,31 +33,37 @@ services:
     entrypoint: ["web"]
     command: ["-addr", ":8080"]
     restart: unless-stopped
-    environment:
-      TZ: Asia/Ho_Chi_Minh
+    environment: *mysql-env
     ports:
       - "${WEB_PORT:-8088}:8080"
+    depends_on:
+      mysql:
+        condition: service_healthy
 
   # One-off scan: docker compose run --rm scanner [flags...]
   scanner:
     build: .
     image: binance-rsi-mfi
-    environment:
-      TZ: Asia/Ho_Chi_Minh
+    environment: *mysql-env
     volumes:
       # Reports written with -out /out/<file> land in ./out on the host.
       - ./out:/out
+    depends_on:
+      mysql:
+        condition: service_healthy
 
   # Continuous scan every 15 minutes: docker compose up -d watcher
   watcher:
     build: .
     image: binance-rsi-mfi
     restart: unless-stopped
-    environment:
-      TZ: Asia/Ho_Chi_Minh
+    environment: *mysql-env
     volumes:
       - ./out:/out
     command: ["-watch", "15m", "-min-confirm", "2", "-quiet"]
+    depends_on:
+      mysql:
+        condition: service_healthy
 
   # go vet + go test against the mounted source, no image rebuild needed:
   #   docker compose run --rm test
@@ -45,3 +77,4 @@ services:
 
 volumes:
   go-cache:
+  mysql-data:

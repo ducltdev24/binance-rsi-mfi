@@ -2,7 +2,42 @@
 
 Quét toàn bộ cặp spot `*/USDT` trên Binance và lọc ra những cặp đang **quá bán / quá mua** theo hai chỉ báo **RSI** và **MFI**, trên nhiều khung thời gian cùng lúc.
 
-Viết bằng Go thuần — **không có dependency ngoài**, không cần API key (chỉ dùng endpoint market data công khai).
+Viết bằng Go thuần (chỉ một dependency: driver MySQL), không cần API key — chỉ dùng endpoint market data công khai.
+
+---
+
+## Cache MySQL
+
+Nến đã đóng thì không bao giờ đổi, nên chúng được lưu vào MySQL và **lần quét sau bỏ hẳn request** nếu chu kỳ nến chưa sang cây mới. Đây là chỗ nhanh lên thật sự: scan bị giới hạn bởi tốc độ request (25 req/s), không phải băng thông, nên chỉ tiết kiệm dung lượng response thì vô nghĩa.
+
+Đo thực tế, 469 cặp × 2 khung `4h,1d`:
+
+| | Thời gian |
+|---|---|
+| Lần 1 — cache rỗng | **38.1s** |
+| Lần 2 — cache ấm | **5.3s** |
+
+Quy tắc: nếu DB đã có cây nến **đang hình thành** của khung đó thì mọi nến đã đóng đều có sẵn → không gọi Binance. Cây `1d` chỉ cần tải lại mỗi ngày một lần, `4h` mỗi 4 tiếng, còn `15m` thì 15 phút. Nếu thiếu, chỉ tải phần đuôi từ cây nến mới nhất đang giữ (`startTime`) thay vì tải lại toàn bộ 200 nến.
+
+Web còn lưu từng lần quét vào bảng `scan_runs`; mở trang là thấy kết quả cũ **ngay** (`GET /api/last`, ~5ms) kèm badge "kết quả đã lưu lúc…", thay vì ngồi chờ 75 giây.
+
+Bật cache:
+
+```bash
+docker compose --project-directory D:/MP/binance-rsi-mfi up -d mysql web
+```
+
+Compose đã cấu hình sẵn biến `MYSQL_DSN`. Chạy trực tiếp thì truyền `-mysql` hoặc đặt biến môi trường `MYSQL_DSN`:
+
+```bash
+go run ./cmd/scanner -mysql "scanner:scanner@tcp(127.0.0.1:3306)/scanner?parseTime=true&charset=utf8mb4&loc=UTC"
+```
+
+Bỏ trống thì mọi thứ chạy y như cũ, không cần MySQL. Nếu MySQL chết giữa chừng, scan vẫn chạy tiếp bằng cách gọi thẳng Binance và in một dòng cảnh báo.
+
+Dung lượng: 469 cặp × 2 khung × 200 nến ≈ 172k dòng ≈ 32 MB. Bảng `klines` khoá chính `(symbol, interval_name, open_time)` nên không phình theo số lần quét; `scan_runs` giữ 200 lần gần nhất (`-keep-runs`).
+
+> Tài khoản MySQL trong `docker-compose.yml` là `scanner/scanner` dùng cho môi trường local, và cổng 3306 **không** publish ra host. Đổi mật khẩu trước khi đưa lên đâu đó công khai.
 
 ---
 
@@ -219,6 +254,7 @@ Mặc định `-closed-only=true`: **bỏ qua cây nến đang chạy**, chỉ t
 | `-out` | | Ghi ra file thay vì stdout |
 | `-watch` | `0` | Quét lặp lại theo chu kỳ, ví dụ `15m` |
 | `-quiet` | `false` | Ẩn tiến trình |
+| `-mysql` | `$MYSQL_DSN` | DSN MySQL để cache nến (rỗng = tắt cache) |
 
 ---
 
@@ -226,19 +262,20 @@ Mặc định `-closed-only=true`: **bỏ qua cây nến đang chạy**, chỉ t
 
 ```
 cmd/scanner/main.go        CLI: flag, vòng lặp watch, ghi output
-cmd/web/main.go            HTTP server + /api/scan (cache 60s, 1 scan/lần)
+cmd/web/main.go            HTTP server + /api/scan, /api/last, /api/progress
 cmd/web/static/            dashboard: HTML/CSS/JS thuần, nhúng bằng go:embed
 internal/binance/          client REST read-only + rate limiter + retry
 internal/indicator/        RSI (Wilder/SMA) và MFI, trả về full series
 internal/scanner/          chọn thị trường, quét song song, chấm điểm tín hiệu
+internal/store/            cache nến + lịch sử quét trên MySQL
 internal/report/           render table / JSON / CSV
 Dockerfile                 3 stage: build -> test -> runtime alpine
-docker-compose.yml         service web / scanner / watcher / test
+docker-compose.yml         service mysql / web / scanner / watcher / test
 ```
 
 CLI và web dùng chung engine trong `internal/`; `/api/scan` render bằng chính `report.Render(..., report.JSON, ...)` nên hai bên không bao giờ lệch nhau.
 
-Mỗi package đều có test; `internal/scanner` test chạy trên một fake Binance server (`httptest`) nên `go test ./...` không cần mạng.
+Mỗi package đều có test; `internal/scanner` test chạy trên một fake Binance server (`httptest`) và một cache in-memory, nên `go test ./...` không cần mạng lẫn MySQL.
 
 ---
 

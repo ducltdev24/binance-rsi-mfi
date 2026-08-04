@@ -25,6 +25,7 @@ import (
 	"github.com/ducltdev24/binance-rsi-mfi/internal/indicator"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/report"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/scanner"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/store"
 )
 
 //go:embed static
@@ -38,6 +39,8 @@ func main() {
 	klines := flag.Int("klines", 200, "candles fetched per interval")
 	cacheTTL := flag.Duration("cache", 2*time.Minute, "how long an identical scan is reused")
 	timeout := flag.Duration("timeout", 5*time.Minute, "timeout for a single scan")
+	mysqlDSN := flag.String("mysql", os.Getenv("MYSQL_DSN"), "MySQL DSN for the candle cache and scan history (empty = disabled)")
+	keepRuns := flag.Int("keep-runs", 200, "how many past scans to keep in MySQL")
 	flag.Parse()
 
 	static, err := fs.Sub(embedded, "static")
@@ -53,10 +56,27 @@ func main() {
 		cacheTTL: *cacheTTL,
 		cache:    map[string]cacheEntry{},
 		static:   http.FileServer(http.FS(static)),
+		keepRuns: *keepRuns,
+	}
+
+	if *mysqlDSN != "" {
+		db, err := store.Open(context.Background(), *mysqlDSN)
+		if err != nil {
+			log.Fatalf("mysql: %v", err)
+		}
+		defer db.Close()
+		srv.store = db
+
+		if st, err := db.Stats(context.Background()); err == nil {
+			log.Printf("mysql cache: %d candles for %d pairs, %d past scans", st.Klines, st.Pairs, st.Runs)
+		}
+	} else {
+		log.Print("mysql not configured: candles are fetched fresh on every scan")
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/scan", srv.handleScan)
+	mux.HandleFunc("/api/last", srv.handleLast)
 	mux.HandleFunc("/api/progress", srv.handleProgress)
 	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -89,11 +109,13 @@ func main() {
 }
 
 type server struct {
-	client  *binance.Client
-	workers int
-	klines  int
-	timeout time.Duration
-	static  http.Handler
+	client   *binance.Client
+	workers  int
+	klines   int
+	timeout  time.Duration
+	static   http.Handler
+	store    *store.DB // nil when MySQL is not configured
+	keepRuns int
 
 	// A scan hits Binance a few hundred times, so only one runs at a time and
 	// an identical request within cacheTTL is served from memory.
@@ -190,6 +212,10 @@ func (s *server) handleScan(w http.ResponseWriter, r *http.Request) {
 	s.setPhase("markets", 0, 0)
 	defer s.endProgress()
 	cfg.Progress = func(done, total int, _ string) { s.setPhase("scan", done, total) }
+	if s.store != nil {
+		cfg.Cache = s.store
+		cfg.OnCacheError = logCacheErrorOnce()
+	}
 
 	sc, err := scanner.New(s.client, cfg)
 	if err != nil {
@@ -228,11 +254,78 @@ func (s *server) handleScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := []byte(buf.String())
-	s.store(key, body)
+	s.remember(key, body)
+	s.persistRun(key, meta, len(results), body)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Cache", "miss")
 	_, _ = w.Write(body)
+}
+
+// persistRun records a finished scan so /api/last can paint the page instantly
+// on the next visit. A storage failure must not fail the request the user is
+// waiting on, so it is only logged.
+func (s *server) persistRun(key string, meta report.Meta, matched int, payload []byte) {
+	if s.store == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	run := store.Run{
+		ParamsKey: key,
+		StartedAt: meta.StartedAt,
+		ElapsedMS: meta.Elapsed.Milliseconds(),
+		Intervals: strings.Join(meta.Intervals, ","),
+		Scanned:   meta.Scanned,
+		Matched:   matched,
+		Payload:   payload,
+	}
+	if err := s.store.SaveRun(ctx, run); err != nil {
+		log.Printf("save run: %v", err)
+		return
+	}
+	if err := s.store.PruneRuns(ctx, s.keepRuns); err != nil {
+		log.Printf("prune runs: %v", err)
+	}
+}
+
+// handleLast serves the most recent stored scan without touching Binance, so
+// the page has something to show while a fresh scan runs.
+func (s *server) handleLast(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprintln(w, `{"error":"no history: MySQL is not configured"}`)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	run, err := s.store.LatestRun(ctx, r.URL.Query().Get("params"), 0)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if run == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprintln(w, `{"error":"no scan stored yet"}`)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Cache", "mysql")
+	w.Header().Set("X-Scan-Age", strconv.Itoa(int(time.Since(run.StartedAt).Seconds())))
+	_, _ = w.Write(run.Payload)
+}
+
+func logCacheErrorOnce() func(error) {
+	var once sync.Once
+	return func(err error) {
+		once.Do(func() { log.Printf("candle cache disabled for this scan: %v", err) })
+	}
 }
 
 func (s *server) cached(key string) ([]byte, time.Time, bool) {
@@ -245,7 +338,7 @@ func (s *server) cached(key string) ([]byte, time.Time, bool) {
 	return e.body, e.at, true
 }
 
-func (s *server) store(key string, body []byte) {
+func (s *server) remember(key string, body []byte) {
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
 	// Drop expired entries so the map cannot grow without bound.

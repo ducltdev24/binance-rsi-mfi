@@ -66,8 +66,10 @@ type SymbolInfoJSON struct {
 }
 
 func buildKlines(n int, rising bool) [][]any {
-	// All candles closed well in the past so -closed-only keeps them.
-	start := time.Now().Add(-time.Duration(n+2) * time.Hour).UnixMilli()
+	// Hourly candles ending with the one currently forming, like the real API:
+	// -closed-only drops that last candle and keeps the n-1 closed ones.
+	current := time.Now().UTC().Truncate(time.Hour)
+	start := current.Add(-time.Duration(n-1) * time.Hour).UnixMilli()
 	out := make([][]any, 0, n)
 	price := 100.0
 	for i := 0; i < n; i++ {

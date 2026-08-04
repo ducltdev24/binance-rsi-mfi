@@ -106,6 +106,14 @@ func (c *Client) Tickers24h(ctx context.Context) ([]Ticker24h, error) {
 
 // Klines returns up to limit candles for symbol/interval, oldest first.
 func (c *Client) Klines(ctx context.Context, symbol, interval string, limit int) ([]Kline, error) {
+	return c.KlinesFrom(ctx, symbol, interval, 0, limit)
+}
+
+// KlinesFrom returns candles for symbol/interval starting at startMs (a Unix
+// millisecond timestamp, inclusive), oldest first. A startMs of 0 asks for the
+// most recent limit candles instead. Passing the open time of the newest
+// candle already held refreshes it and appends whatever came after.
+func (c *Client) KlinesFrom(ctx context.Context, symbol, interval string, startMs int64, limit int) ([]Kline, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 500
 	}
@@ -114,11 +122,52 @@ func (c *Client) Klines(ctx context.Context, symbol, interval string, limit int)
 		"interval": {interval},
 		"limit":    {strconv.Itoa(limit)},
 	}
+	if startMs > 0 {
+		q.Set("startTime", strconv.FormatInt(startMs, 10))
+	}
 	var out []Kline
 	if err := c.get(ctx, "/api/v3/klines", q, &out); err != nil {
 		return nil, fmt.Errorf("%s %s: %w", symbol, interval, err)
 	}
 	return out, nil
+}
+
+// intervalDurations maps the fixed-length kline intervals to their period.
+// "1M" is deliberately absent: calendar months vary in length, so callers that
+// need an exact period must treat it as unknown.
+var intervalDurations = map[string]time.Duration{
+	"1s": time.Second,
+	"1m": time.Minute, "3m": 3 * time.Minute, "5m": 5 * time.Minute,
+	"15m": 15 * time.Minute, "30m": 30 * time.Minute,
+	"1h": time.Hour, "2h": 2 * time.Hour, "4h": 4 * time.Hour,
+	"6h": 6 * time.Hour, "8h": 8 * time.Hour, "12h": 12 * time.Hour,
+	"1d": 24 * time.Hour, "3d": 72 * time.Hour, "1w": 7 * 24 * time.Hour,
+}
+
+// IntervalDuration returns the length of one candle of the given interval.
+// The second result is false for intervals with no fixed length ("1M").
+func IntervalDuration(interval string) (time.Duration, bool) {
+	d, ok := intervalDurations[interval]
+	return d, ok
+}
+
+// PeriodStart returns the open time of the candle that is forming at now.
+// Binance aligns candles to the Unix epoch in UTC, except for 1w which opens
+// on Monday and 3d which counts from the epoch.
+func PeriodStart(interval string, now time.Time) (time.Time, bool) {
+	d, ok := IntervalDuration(interval)
+	if !ok {
+		return time.Time{}, false
+	}
+	offset := int64(0)
+	if interval == "1w" {
+		// The epoch was a Thursday and weekly candles open on Monday, so the
+		// first aligned boundary is 1970-01-05.
+		offset = int64(4 * 24 * time.Hour / time.Millisecond)
+	}
+	period := int64(d / time.Millisecond)
+	ms := now.UTC().UnixMilli() - offset
+	return time.UnixMilli(ms - ms%period + offset).UTC(), true
 }
 
 func (c *Client) get(ctx context.Context, path string, q url.Values, out any) error {

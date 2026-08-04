@@ -42,8 +42,20 @@ type Config struct {
 	MinConfirm int       // minimum number of intervals that must fire
 	Side       Direction // "" = both
 
+	// Cache, if set, persists candles between runs. It is advisory: any error
+	// it returns falls back to a plain Binance call.
+	Cache KlineCache
+	// OnCacheError, if set, receives cache failures so they are not silent.
+	OnCacheError func(error)
+
 	// Progress, if set, is called from a single goroutine after each symbol.
 	Progress func(done, total int, symbol string)
+}
+
+// KlineCache stores candles between scans. Implemented by internal/store.
+type KlineCache interface {
+	LoadKlines(ctx context.Context, symbol, interval string, limit int) ([]binance.Kline, error)
+	SaveKlines(ctx context.Context, symbol, interval string, klines []binance.Kline) error
 }
 
 // Market is a tradable pair plus its 24h stats.
@@ -307,7 +319,7 @@ func (s *Scanner) analyse(ctx context.Context, m Market) Result {
 	for _, interval := range s.cfg.Intervals {
 		ir := IntervalResult{Interval: interval, Signal: Signal{Direction: Neutral, Label: "-"}}
 
-		klines, err := s.client.Klines(ctx, m.Symbol, interval, s.cfg.KlineLimit)
+		klines, err := s.klines(ctx, m.Symbol, interval)
 		if err != nil {
 			ir.Err = err.Error()
 			res.Intervals = append(res.Intervals, ir)
@@ -369,6 +381,109 @@ func (s *Scanner) analyse(ctx context.Context, m Market) Result {
 		res.Bias, res.Confirmations, res.Score = Neutral, 0, 0
 	}
 	return res
+}
+
+// klines returns the candles to run the indicators on, using the cache when
+// one is configured.
+//
+// The cache only pays off when it lets us skip the request entirely, because
+// the scan is limited by the request rate, not by bandwidth. That happens when
+// we already hold the candle currently forming: every earlier candle is then
+// closed and final, which is exactly what ClosedOnly mode needs. Otherwise we
+// still ask Binance, but only from the newest candle we have onwards.
+func (s *Scanner) klines(ctx context.Context, symbol, interval string) ([]binance.Kline, error) {
+	limit := s.cfg.KlineLimit
+	if s.cfg.Cache == nil {
+		return s.client.Klines(ctx, symbol, interval, limit)
+	}
+
+	cached, err := s.cfg.Cache.LoadKlines(ctx, symbol, interval, limit)
+	if err != nil {
+		s.cacheError(err)
+		cached = nil
+	}
+
+	if s.cfg.ClosedOnly && len(cached) >= limit && holdsCurrentCandle(cached, interval, time.Now()) {
+		return cached, nil
+	}
+
+	var startMs int64
+	if len(cached) > 0 {
+		// Re-request the newest candle we hold: it may have been stored while
+		// it was still forming.
+		startMs = cached[len(cached)-1].OpenTime.UnixMilli()
+	}
+
+	fresh, err := s.client.KlinesFrom(ctx, symbol, interval, startMs, limit)
+	if err != nil {
+		// Stale candles still beat no reading at all.
+		if len(cached) > 0 {
+			return cached, nil
+		}
+		return nil, err
+	}
+
+	if err := s.cfg.Cache.SaveKlines(ctx, symbol, interval, fresh); err != nil {
+		s.cacheError(err)
+	}
+	return mergeKlines(cached, fresh, limit), nil
+}
+
+func (s *Scanner) cacheError(err error) {
+	if s.cfg.OnCacheError != nil {
+		s.cfg.OnCacheError(err)
+	}
+}
+
+// holdsCurrentCandle reports whether klines already contains the candle that
+// is forming right now, which means every closed candle is present too.
+func holdsCurrentCandle(klines []binance.Kline, interval string, now time.Time) bool {
+	if len(klines) == 0 {
+		return false
+	}
+	start, ok := binance.PeriodStart(interval, now)
+	if !ok {
+		return false // variable-length interval: never trust the cache alone
+	}
+	return !klines[len(klines)-1].OpenTime.Before(start)
+}
+
+// mergeKlines overlays fresh onto cached by open time and keeps the newest
+// limit candles, oldest first.
+func mergeKlines(cached, fresh []binance.Kline, limit int) []binance.Kline {
+	if len(cached) == 0 {
+		return tail(fresh, limit)
+	}
+	byOpen := make(map[int64]binance.Kline, len(cached)+len(fresh))
+	order := make([]int64, 0, len(cached)+len(fresh))
+	for _, k := range cached {
+		ms := k.OpenTime.UnixMilli()
+		if _, seen := byOpen[ms]; !seen {
+			order = append(order, ms)
+		}
+		byOpen[ms] = k
+	}
+	for _, k := range fresh {
+		ms := k.OpenTime.UnixMilli()
+		if _, seen := byOpen[ms]; !seen {
+			order = append(order, ms)
+		}
+		byOpen[ms] = k // fresh always wins
+	}
+	sort.Slice(order, func(i, j int) bool { return order[i] < order[j] })
+
+	out := make([]binance.Kline, 0, len(order))
+	for _, ms := range order {
+		out = append(out, byOpen[ms])
+	}
+	return tail(out, limit)
+}
+
+func tail(klines []binance.Kline, limit int) []binance.Kline {
+	if limit > 0 && len(klines) > limit {
+		return klines[len(klines)-limit:]
+	}
+	return klines
 }
 
 func split(klines []binance.Kline) (highs, lows, closes, volumes []float64) {

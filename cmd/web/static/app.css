@@ -233,6 +233,11 @@ td.pair a:hover { color: var(--accent); text-decoration: underline; }
   border: 1px solid color-mix(in srgb, var(--short) 30%, transparent);
   font-size: 14px;
 }
+.banner.info {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+}
 
 /* ---------- legend ---------- */
 .legend { padding: 16px; }

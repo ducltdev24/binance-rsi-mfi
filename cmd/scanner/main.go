@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/ducltdev24/binance-rsi-mfi/internal/indicator"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/report"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/scanner"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/store"
 )
 
 type options struct {
@@ -56,6 +58,8 @@ type options struct {
 	out    string
 	watch  time.Duration
 	quiet  bool
+
+	mysqlDSN string
 }
 
 func main() {
@@ -104,6 +108,7 @@ func run() error {
 	fs.StringVar(&o.out, "out", "", "write output to this file instead of stdout")
 	fs.DurationVar(&o.watch, "watch", 0, "rescan on this interval, e.g. 5m (0 = run once)")
 	fs.BoolVar(&o.quiet, "quiet", false, "hide progress output")
+	fs.StringVar(&o.mysqlDSN, "mysql", os.Getenv("MYSQL_DSN"), "MySQL DSN to cache candles between runs (empty = no cache)")
 
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Scan Binance spot pairs for RSI/MFI oversold and overbought setups.")
@@ -128,6 +133,25 @@ func run() error {
 		}
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if o.mysqlDSN != "" {
+		db, err := store.Open(ctx, o.mysqlDSN)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+
+		cfg.Cache = db
+		cfg.OnCacheError = warnOnce()
+		if !o.quiet {
+			if st, err := db.Stats(ctx); err == nil {
+				fmt.Fprintf(os.Stderr, "mysql cache: %d candles for %d pairs\n", st.Klines, st.Pairs)
+			}
+		}
+	}
+
 	client := binance.New(
 		binance.WithBaseURL(o.baseURL),
 		binance.WithRequestsPerSecond(o.rps),
@@ -136,9 +160,6 @@ func run() error {
 	if err != nil {
 		return err
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	for {
 		if err := cycle(ctx, sc, o, cfg, format); err != nil {
@@ -272,6 +293,17 @@ func cycle(ctx context.Context, sc *scanner.Scanner, o options, cfg scanner.Conf
 	}
 	fmt.Fprintf(os.Stderr, "%d result(s) written to %s\n", len(results), o.out)
 	return nil
+}
+
+// warnOnce reports the first cache failure and stays quiet afterwards: when
+// MySQL is down every symbol fails, and one line is enough to explain it.
+func warnOnce() func(error) {
+	var once sync.Once
+	return func(err error) {
+		once.Do(func() {
+			fmt.Fprintf(os.Stderr, "\rcache disabled for this run: %v\n", err)
+		})
+	}
 }
 
 func splitList(s string) []string {

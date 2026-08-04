@@ -82,6 +82,7 @@ async function scan() {
 }
 
 function showError(msg) {
+  el.banner.className = 'banner';
   el.banner.textContent = 'Lỗi: ' + msg;
   el.banner.hidden = false;
 }
@@ -325,4 +326,30 @@ el.autoRefresh.addEventListener('change', syncAutoRefresh);
 el.autoInterval.addEventListener('change', syncAutoRefresh);
 $('symbols').addEventListener('keydown', (e) => { if (e.key === 'Enter') scan(); });
 
-scan();
+// Paint the last stored scan first — it arrives in milliseconds from MySQL,
+// whereas a fresh full-market scan takes over a minute. Only scan on load when
+// there is no history to show.
+async function boot() {
+  try {
+    const res = await fetch('/api/last');
+    if (!res.ok) throw new Error('no history');
+    const body = await res.json();
+    state.data = body;
+    render();
+    showStale(Number(res.headers.get('X-Scan-Age') || 0));
+  } catch (_) {
+    scan();
+  }
+}
+
+function showStale(ageSeconds) {
+  const when = new Date(state.data.generated_at).toLocaleString('vi-VN');
+  const age = ageSeconds >= 3600
+    ? `${Math.round(ageSeconds / 3600)} giờ`
+    : `${Math.max(1, Math.round(ageSeconds / 60))} phút`;
+  el.banner.className = 'banner info';
+  el.banner.textContent = `Đang xem kết quả đã lưu lúc ${when} (${age} trước). Bấm “Quét ngay” để cập nhật.`;
+  el.banner.hidden = false;
+}
+
+boot();
