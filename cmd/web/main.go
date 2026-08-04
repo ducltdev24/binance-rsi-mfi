@@ -33,10 +33,10 @@ var embedded embed.FS
 func main() {
 	addr := flag.String("addr", ":8080", "listen address")
 	baseURL := flag.String("base-url", binance.DefaultBaseURL, "Binance REST host")
-	rps := flag.Float64("rps", 18, "max Binance requests per second")
+	rps := flag.Float64("rps", 25, "max Binance requests per second")
 	workers := flag.Int("workers", 8, "concurrent symbol workers")
 	klines := flag.Int("klines", 200, "candles fetched per interval")
-	cacheTTL := flag.Duration("cache", 60*time.Second, "how long an identical scan is reused")
+	cacheTTL := flag.Duration("cache", 2*time.Minute, "how long an identical scan is reused")
 	timeout := flag.Duration("timeout", 5*time.Minute, "timeout for a single scan")
 	flag.Parse()
 
@@ -57,6 +57,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/scan", srv.handleScan)
+	mux.HandleFunc("/api/progress", srv.handleProgress)
 	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintln(w, `{"status":"ok"}`)
@@ -100,11 +101,59 @@ type server struct {
 	cacheMu  sync.RWMutex
 	cache    map[string]cacheEntry
 	cacheTTL time.Duration
+
+	// progress is polled by the page while a scan is in flight; scanning the
+	// whole market takes well over a minute, so a spinner alone is not enough.
+	progMu sync.RWMutex
+	prog   progress
 }
 
 type cacheEntry struct {
 	body []byte
 	at   time.Time
+}
+
+type progress struct {
+	Running bool      `json:"running"`
+	Phase   string    `json:"phase"` // "markets" | "scan"
+	Done    int       `json:"done"`
+	Total   int       `json:"total"`
+	Started time.Time `json:"-"`
+}
+
+func (s *server) setPhase(phase string, done, total int) {
+	s.progMu.Lock()
+	defer s.progMu.Unlock()
+	if !s.prog.Running {
+		s.prog.Started = time.Now()
+	}
+	s.prog.Running = true
+	s.prog.Phase = phase
+	s.prog.Done = done
+	s.prog.Total = total
+}
+
+func (s *server) endProgress() {
+	s.progMu.Lock()
+	defer s.progMu.Unlock()
+	s.prog = progress{}
+}
+
+func (s *server) handleProgress(w http.ResponseWriter, r *http.Request) {
+	s.progMu.RLock()
+	p := s.prog
+	s.progMu.RUnlock()
+
+	out := struct {
+		progress
+		ElapsedMS int64 `json:"elapsed_ms"`
+	}{progress: p}
+	if p.Running {
+		out.ElapsedMS = time.Since(p.Started).Milliseconds()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 func (s *server) handleScan(w http.ResponseWriter, r *http.Request) {
@@ -138,6 +187,10 @@ func (s *server) handleScan(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
 
+	s.setPhase("markets", 0, 0)
+	defer s.endProgress()
+	cfg.Progress = func(done, total int, _ string) { s.setPhase("scan", done, total) }
+
 	sc, err := scanner.New(s.client, cfg)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -150,6 +203,8 @@ func (s *server) handleScan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
+	s.setPhase("scan", 0, len(markets))
+
 	results, err := sc.Scan(ctx, markets)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)
@@ -214,7 +269,7 @@ func (s *server) configFrom(q map[string][]string) (scanner.Config, error) {
 
 	cfg := scanner.Config{
 		Quote:            "USDT",
-		MinQuoteVolume:   10_000_000,
+		MinQuoteVolume:   0, // scan every pair unless the page asks for a filter
 		ExcludeStable:    true,
 		ExcludeLeveraged: true,
 		Intervals:        []string{"15m", "1h", "4h", "1d"},

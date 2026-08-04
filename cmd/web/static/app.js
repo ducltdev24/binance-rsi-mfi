@@ -10,6 +10,8 @@ const el = {
   stats: $('stats'),
   loading: $('loading'),
   elapsed: $('elapsed'),
+  progressText: $('progressText'),
+  progressFill: $('progressFill'),
   empty: $('empty'),
   table: $('table'),
   thead: $('thead'),
@@ -19,6 +21,7 @@ const el = {
 let state = { data: null, sort: { key: 'confirmations', dir: 'desc' }, busy: false };
 let autoTimer = null;
 let tickTimer = null;
+let progressTimer = null;
 
 /* ---------- query building ---------- */
 
@@ -86,14 +89,42 @@ function showError(msg) {
 function startTicker() {
   const t0 = Date.now();
   el.elapsed.textContent = '0.0s';
+  el.progressText.textContent = 'Đang lấy danh sách cặp từ Binance…';
+  el.progressFill.style.width = '0%';
+
   tickTimer = setInterval(() => {
     el.elapsed.textContent = ((Date.now() - t0) / 1000).toFixed(1) + 's';
   }, 100);
+
+  // The server reports how many pairs it has finished; a full-market scan can
+  // run well over a minute, so show real progress rather than a bare spinner.
+  progressTimer = setInterval(pollProgress, 700);
+  pollProgress();
+}
+
+async function pollProgress() {
+  try {
+    const res = await fetch('/api/progress', { cache: 'no-store' });
+    if (!res.ok) return;
+    const p = await res.json();
+    if (!p.running) return;
+    if (p.phase === 'scan' && p.total > 0) {
+      const pct = Math.round((p.done / p.total) * 100);
+      el.progressText.textContent = `Đang quét ${p.done}/${p.total} cặp… (${pct}%)`;
+      el.progressFill.style.width = pct + '%';
+    } else {
+      el.progressText.textContent = 'Đang lấy danh sách cặp từ Binance…';
+    }
+  } catch (_) {
+    /* the scan request itself surfaces any real failure */
+  }
 }
 
 function stopTicker() {
   clearInterval(tickTimer);
+  clearInterval(progressTimer);
   tickTimer = null;
+  progressTimer = null;
 }
 
 /* ---------- rendering ---------- */
@@ -218,8 +249,13 @@ function signalCell(iv) {
 
   if (!iv || iv.error) {
     box.classList.add('na');
-    box.textContent = iv && iv.error ? 'lỗi' : '–';
-    box.title = (iv && iv.error) || 'không có dữ liệu';
+    if (iv && iv.insufficient) {
+      box.textContent = 'n/a';
+      box.title = 'Cặp mới niêm yết, chưa đủ nến cho khung này';
+    } else {
+      box.textContent = iv && iv.error ? 'lỗi' : '–';
+      box.title = (iv && iv.error) || 'không có dữ liệu';
+    }
     cell.appendChild(box);
     return cell;
   }

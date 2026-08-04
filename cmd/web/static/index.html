@@ -68,11 +68,11 @@
     <div class="field">
       <label for="minVolume">Volume 24h tối thiểu (USDT)</label>
       <select id="minVolume">
-        <option value="0">Không lọc</option>
-        <option value="1000000">1M</option>
-        <option value="10000000" selected>10M</option>
-        <option value="50000000">50M</option>
-        <option value="200000000">200M</option>
+        <option value="0" selected>Không lọc — quét tất cả</option>
+        <option value="1000000">≥ 1M</option>
+        <option value="10000000">≥ 10M</option>
+        <option value="50000000">≥ 50M</option>
+        <option value="200000000">≥ 200M</option>
       </select>
     </div>
 
@@ -132,8 +132,9 @@
   <section class="panel table-wrap">
     <div id="loading" class="loading" hidden>
       <div class="spinner"></div>
-      <p>Đang tải nến từ Binance… <span id="elapsed">0.0s</span></p>
-      <p class="hint">Quét cả thị trường trên nhiều khung có thể mất 1–2 phút.</p>
+      <p id="progressText">Đang lấy danh sách cặp từ Binance…</p>
+      <div class="progress-bar"><div id="progressFill"></div></div>
+      <p class="hint">Đã chạy <span id="elapsed">0.0s</span> — quét cả thị trường trên nhiều khung có thể mất 1–2 phút.</p>
     </div>
     <div id="empty" class="empty" hidden>Không có cặp nào khớp bộ lọc hiện tại.</div>
     <table id="table" hidden>
@@ -150,6 +151,8 @@
       <li><span class="pill short strong">S!</span> RSI <em>và</em> MFI cùng quá mua</li>
       <li><span class="pill short">S</span> chỉ một trong hai chỉ báo quá mua</li>
       <li><span class="pill">–</span> trung tính, hoặc hai chỉ báo mâu thuẫn nhau</li>
+      <li><span class="pill">n/a</span> cặp mới niêm yết, chưa đủ nến cho khung đó</li>
+      <li><span class="pill">lỗi</span> không tải được nến từ Binance</li>
     </ul>
     <p class="disclaimer">Đây là công cụ hiển thị chỉ báo kỹ thuật, không phải lời khuyên đầu tư. RSI/MFI quá bán không đảm bảo giá sẽ tăng — trong xu hướng giảm mạnh chỉ báo có thể nằm vùng quá bán rất lâu.</p>
   </section>

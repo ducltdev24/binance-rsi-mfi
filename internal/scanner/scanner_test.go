@@ -24,6 +24,7 @@ func fakeBinance(t *testing.T) *httptest.Server {
 		writeJSON(t, w, map[string]any{"symbols": []SymbolInfoJSON{
 			{"FALLUSDT", "TRADING", "FALL", "USDT", true},
 			{"RISEUSDT", "TRADING", "RISE", "USDT", true},
+			{"NEWUSDT", "TRADING", "NEW", "USDT", true},     // listed today: too few candles
 			{"QUIETUSDT", "TRADING", "QUIET", "USDT", true}, // filtered out: low volume
 			{"USDCUSDT", "TRADING", "USDC", "USDT", true},   // filtered out: stablecoin
 			{"HALTUSDT", "BREAK", "HALT", "USDT", true},     // filtered out: not trading
@@ -34,12 +35,18 @@ func fakeBinance(t *testing.T) *httptest.Server {
 		writeJSON(t, w, []map[string]string{
 			{"symbol": "FALLUSDT", "lastPrice": "10", "priceChangePercent": "-8.5", "quoteVolume": "50000000", "volume": "5000000"},
 			{"symbol": "RISEUSDT", "lastPrice": "20", "priceChangePercent": "9.1", "quoteVolume": "90000000", "volume": "4500000"},
+			{"symbol": "NEWUSDT", "lastPrice": "5", "priceChangePercent": "3.3", "quoteVolume": "30000000", "volume": "6000000"},
 			{"symbol": "QUIETUSDT", "lastPrice": "1", "priceChangePercent": "0.1", "quoteVolume": "1000", "volume": "1000"},
 			{"symbol": "USDCUSDT", "lastPrice": "1", "priceChangePercent": "0", "quoteVolume": "800000000", "volume": "800000000"},
 		})
 	})
 	mux.HandleFunc("/api/v3/klines", func(w http.ResponseWriter, r *http.Request) {
 		symbol := r.URL.Query().Get("symbol")
+		// A freshly listed pair returns only a handful of candles.
+		if strings.HasPrefix(symbol, "NEW") {
+			writeJSON(t, w, buildKlines(5, false))
+			return
+		}
 		rising := strings.HasPrefix(symbol, "RISE")
 		writeJSON(t, w, buildKlines(60, rising))
 	})
@@ -135,9 +142,40 @@ func TestMarketsFiltering(t *testing.T) {
 		got[i] = m.Symbol
 	}
 	// Sorted by 24h quote volume, descending.
-	want := []string{"RISEUSDT", "FALLUSDT"}
+	want := []string{"RISEUSDT", "FALLUSDT", "NEWUSDT"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestNewlyListedPairIsFlaggedNotFailed(t *testing.T) {
+	cfg := testConfig()
+	cfg.MinConfirm = 0 // keep pairs that produced no signal at all
+	cfg.Symbols = []string{"NEWUSDT"}
+	sc := newTestScanner(t, cfg)
+	ctx := context.Background()
+
+	markets, err := sc.Markets(ctx)
+	if err != nil {
+		t.Fatalf("Markets: %v", err)
+	}
+	results, err := sc.Scan(ctx, markets)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
+	}
+
+	iv := results[0].Intervals[0]
+	if !iv.Insufficient {
+		t.Errorf("want Insufficient=true for a pair with 5 candles, got err=%q", iv.Err)
+	}
+	if iv.Err == "" {
+		t.Error("want the underlying error kept for the tooltip")
+	}
+	if results[0].Bias != Neutral || results[0].Confirmations != 0 {
+		t.Errorf("got %s/%d, want NEUTRAL/0", results[0].Bias, results[0].Confirmations)
 	}
 }
 

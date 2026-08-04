@@ -89,13 +89,13 @@ func run() error {
 	fs.Float64Var(&o.mfiLow, "mfi-low", 20, "MFI oversold level")
 	fs.Float64Var(&o.mfiHigh, "mfi-high", 80, "MFI overbought level")
 
-	fs.Float64Var(&o.minVolume, "min-volume", 10_000_000, "minimum 24h quote volume to include a pair")
+	fs.Float64Var(&o.minVolume, "min-volume", 0, "minimum 24h quote volume to include a pair (0 = every pair)")
 	fs.IntVar(&o.top, "top", 0, "keep only the N most traded pairs (0 = no limit)")
 	fs.BoolVar(&o.includeStable, "include-stable", false, "include stablecoin pairs such as USDCUSDT")
 	fs.BoolVar(&o.includeLeveraged, "include-leveraged", false, "include leveraged tokens such as BTCUPUSDT")
 
 	fs.IntVar(&o.workers, "workers", 8, "concurrent symbol workers")
-	fs.Float64Var(&o.rps, "rps", 18, "max Binance requests per second")
+	fs.Float64Var(&o.rps, "rps", 25, "max Binance requests per second")
 	fs.IntVar(&o.minConfirm, "min-confirm", 1, "minimum number of intervals that must agree")
 	fs.StringVar(&o.side, "side", "both", "filter results: long, short or both")
 	fs.DurationVar(&o.timeout, "timeout", 5*time.Minute, "timeout for a single scan cycle")

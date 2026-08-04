@@ -14,6 +14,8 @@ docker compose --project-directory D:/MP/binance-rsi-mfi up -d --build web
 
 Mở http://localhost:8088 — chọn khung thời gian, hướng LONG/SHORT, số khung xác nhận, ngưỡng RSI/MFI ngay trên trang; có bật tự động quét lại theo chu kỳ. Đổi cổng bằng `WEB_PORT=9000 docker compose up -d web`.
 
+Mặc định trang quét **toàn bộ** cặp USDT nên mất khoảng 75 giây; thanh tiến trình hiển thị số cặp đã xử lý (lấy từ `GET /api/progress`). Kết quả được cache 2 phút cho cùng bộ tham số.
+
 Dashboard gọi `GET /api/scan`, trả về đúng payload JSON mà `scanner -format json` sinh ra, nên có thể dùng làm API luôn:
 
 ```bash
@@ -88,10 +90,16 @@ cd D:/MP/binance-rsi-mfi && go test ./...
 
 ## Ví dụ sử dụng
 
-Quét toàn thị trường USDT (volume 24h ≥ 10 triệu USDT), 4 khung `15m/1h/4h/1d`:
+Quét **toàn bộ** cặp `*/USDT` spot (~470 cặp), 4 khung `15m/1h/4h/1d`:
 
 ```bash
 go run ./cmd/scanner
+```
+
+Muốn nhanh hơn thì lọc theo thanh khoản — `-min-volume 10000000` còn khoảng 35 cặp, `-min-volume 1000000` còn khoảng 150:
+
+```bash
+go run ./cmd/scanner -min-volume 1000000
 ```
 
 Chỉ lấy cặp có **ít nhất 2 khung** cùng báo tín hiệu (độ tin cậy cao hơn nhiều):
@@ -147,7 +155,8 @@ Binance 2026-08-04 09:12:33 scan  |  RSI(14,wilder) 30/70  MFI(14) 20/80  |  int
 Legend: value is RSI/MFI on that interval.
   L  = oversold (long bias)      L! = RSI and MFI both oversold
   S  = overbought (short bias)   S! = RSI and MFI both overbought
-  x  = data unavailable for that interval
+  n/a = pair too newly listed for that interval
+  err = candles could not be fetched
 ```
 
 Kết quả được sắp xếp theo: số khung xác nhận → điểm mạnh tín hiệu → volume 24h.
@@ -197,14 +206,14 @@ Mặc định `-closed-only=true`: **bỏ qua cây nến đang chạy**, chỉ t
 | `-smoothing` | `wilder` | `wilder` hoặc `sma` |
 | `-rsi-low` / `-rsi-high` | `30` / `70` | Ngưỡng RSI |
 | `-mfi-low` / `-mfi-high` | `20` / `80` | Ngưỡng MFI |
-| `-min-volume` | `10000000` | Volume 24h tối thiểu (tính bằng quote asset) |
+| `-min-volume` | `0` | Volume 24h tối thiểu (0 = quét tất cả ~470 cặp) |
 | `-top` | `0` | Chỉ giữ N cặp thanh khoản cao nhất (0 = không giới hạn) |
 | `-include-stable` | `false` | Cho phép cặp stablecoin (USDCUSDT…) |
 | `-include-leveraged` | `false` | Cho phép token đòn bẩy (BTCUPUSDT…) |
 | `-min-confirm` | `1` | Số khung tối thiểu phải xác nhận |
 | `-side` | `both` | `long`, `short` hoặc `both` |
 | `-workers` | `8` | Số goroutine quét song song |
-| `-rps` | `18` | Giới hạn request/giây tới Binance |
+| `-rps` | `25` | Giới hạn request/giây tới Binance |
 | `-timeout` | `5m` | Timeout cho một lượt quét |
 | `-format` | `table` | `table`, `json`, `csv` |
 | `-out` | | Ghi ra file thay vì stdout |
@@ -235,6 +244,8 @@ Mỗi package đều có test; `internal/scanner` test chạy trên một fake B
 
 ## Lưu ý
 
-Rate limit: quét ~350 cặp × 4 khung ≈ 1400 request. Với `-rps 18` mất khoảng 80 giây và nằm an toàn trong hạn mức weight của Binance. Tăng `-rps` sẽ nhanh hơn nhưng dễ dính HTTP 429 (client tự động retry với backoff, nhưng 418 nghĩa là IP đã bị ban tạm thời).
+Rate limit: quét toàn bộ ~470 cặp × 4 khung ≈ 1880 request. Với `-rps 25` mất khoảng 75 giây, tiêu tốn ~3000 weight/phút — an toàn dưới hạn mức 6000/phút của Binance. Tăng `-rps` sẽ nhanh hơn nhưng dễ dính HTTP 429 (client tự động retry với backoff, còn 418 nghĩa là IP đã bị ban tạm thời).
+
+Giảm bớt số request bằng cách bớt khung thời gian (`-intervals 1h,4h`) hoặc lọc thanh khoản (`-min-volume`), vì tổng request = số cặp × số khung.
 
 Đây là công cụ hiển thị chỉ báo kỹ thuật, **không phải lời khuyên đầu tư**. RSI/MFI quá bán không có nghĩa giá sẽ tăng — trong xu hướng giảm mạnh chỉ báo có thể nằm vùng quá bán rất lâu.

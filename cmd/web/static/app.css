@@ -198,8 +198,23 @@ td.pair a:hover { color: var(--accent); text-decoration: underline; }
 
 /* ---------- states ---------- */
 .loading, .empty { padding: 48px 24px; text-align: center; color: var(--muted); }
-.loading p { margin: 6px 0 0; }
+.loading p { margin: 10px 0 0; }
 .loading .hint { font-size: 13px; opacity: .8; }
+.progress-bar {
+  width: min(340px, 80%);
+  height: 6px;
+  margin: 12px auto 0;
+  background: var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.progress-bar > div {
+  height: 100%;
+  width: 0;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width .3s ease;
+}
 .spinner {
   width: 26px; height: 26px; margin: 0 auto;
   border: 3px solid var(--border);

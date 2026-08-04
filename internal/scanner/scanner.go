@@ -65,6 +65,9 @@ type IntervalResult struct {
 	MFI       float64   `json:"mfi"`
 	Signal    Signal    `json:"signal"`
 	Err       string    `json:"error,omitempty"`
+	// Insufficient separates "this pair is too newly listed to have enough
+	// candles on this interval" from an actual fetch failure.
+	Insufficient bool `json:"insufficient,omitempty"`
 }
 
 // Result is everything the scan found about one pair.
@@ -318,12 +321,14 @@ func (s *Scanner) analyse(ctx context.Context, m Market) Result {
 		rsiSeries, err := indicator.RSI(closes, s.cfg.RSIPeriod, s.cfg.Smoothing)
 		if err != nil {
 			ir.Err = err.Error()
+			ir.Insufficient = errors.Is(err, indicator.ErrNotEnoughData)
 			res.Intervals = append(res.Intervals, ir)
 			continue
 		}
 		mfiSeries, err := indicator.MFI(highs, lows, closes, volumes, s.cfg.MFIPeriod)
 		if err != nil {
 			ir.Err = err.Error()
+			ir.Insufficient = errors.Is(err, indicator.ErrNotEnoughData)
 			res.Intervals = append(res.Intervals, ir)
 			continue
 		}

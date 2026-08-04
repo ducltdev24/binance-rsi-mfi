@@ -114,7 +114,11 @@ func renderCSV(w io.Writer, results []scanner.Result, meta Meta) error {
 		for _, name := range meta.Intervals {
 			iv, ok := byInterval[name]
 			if !ok || iv.Err != "" {
-				row = append(row, "", "", "error")
+				status := "error"
+				if ok && iv.Insufficient {
+					status = "insufficient_data"
+				}
+				row = append(row, "", "", status)
 				continue
 			}
 			row = append(row,
@@ -178,14 +182,18 @@ func renderTable(w io.Writer, results []scanner.Result, meta Meta) error {
 	fmt.Fprintln(w, "\nLegend: value is RSI/MFI on that interval.")
 	fmt.Fprintln(w, "  L  = oversold (long bias)      L! = RSI and MFI both oversold")
 	fmt.Fprintln(w, "  S  = overbought (short bias)   S! = RSI and MFI both overbought")
-	fmt.Fprintln(w, "  x  = data unavailable for that interval")
+	fmt.Fprintln(w, "  n/a = pair too newly listed for that interval")
+	fmt.Fprintln(w, "  err = candles could not be fetched")
 	fmt.Fprintln(w, "\nThis is indicator output, not trading advice.")
 	return nil
 }
 
 func formatCell(iv scanner.IntervalResult) string {
-	if iv.Interval == "" || iv.Err != "" {
-		return "x"
+	switch {
+	case iv.Insufficient:
+		return "n/a"
+	case iv.Interval == "" || iv.Err != "":
+		return "err"
 	}
 	mark := ""
 	switch iv.Signal.Direction {
