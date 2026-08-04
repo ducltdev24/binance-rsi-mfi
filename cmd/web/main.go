@@ -24,6 +24,7 @@ import (
 	"github.com/ducltdev24/binance-rsi-mfi/internal/binance"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/category"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/indicator"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/marketcap"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/report"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/scanner"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/store"
@@ -42,6 +43,9 @@ func main() {
 	timeout := flag.Duration("timeout", 5*time.Minute, "timeout for a single scan")
 	mysqlDSN := flag.String("mysql", os.Getenv("MYSQL_DSN"), "MySQL DSN for the candle cache and scan history (empty = disabled)")
 	keepRuns := flag.Int("keep-runs", 200, "how many past scans to keep in MySQL")
+	mcapPages := flag.Int("mcap-pages", 8, "CoinGecko pages of 250 coins to fetch when refreshing market caps")
+	mcapTTL := flag.Duration("mcap-ttl", 12*time.Hour, "how long market caps stay fresh (0 = never fetch)")
+	coingeckoKey := flag.String("coingecko-key", os.Getenv("COINGECKO_API_KEY"), "CoinGecko demo API key, which lifts the free rate limit")
 	flag.Parse()
 
 	static, err := fs.Sub(embedded, "static")
@@ -58,6 +62,10 @@ func main() {
 		cache:    map[string]cacheEntry{},
 		static:   http.FileServer(http.FS(static)),
 		keepRuns: *keepRuns,
+
+		mcapClient: marketcap.New(marketcap.WithAPIKey(*coingeckoKey)),
+		mcapPages:  *mcapPages,
+		mcapTTL:    *mcapTTL,
 	}
 
 	if *mysqlDSN != "" {
@@ -73,6 +81,13 @@ func main() {
 		}
 	} else {
 		log.Print("mysql not configured: candles are fetched fresh on every scan")
+	}
+
+	// CoinGecko's free tier takes minutes for the full list, so market caps are
+	// refreshed in the background: scans run immediately, with whatever data is
+	// already available.
+	if *mcapTTL > 0 {
+		go srv.refreshMarketCapsLoop(context.Background())
 	}
 
 	mux := http.NewServeMux()
@@ -129,6 +144,80 @@ type server struct {
 	// whole market takes well over a minute, so a spinner alone is not enough.
 	progMu sync.RWMutex
 	prog   progress
+
+	mcapClient *marketcap.Client
+	mcapPages  int
+	mcapTTL    time.Duration
+	mcapMu     sync.RWMutex
+	mcaps      map[string]marketcap.Info
+	mcapsAt    time.Time
+}
+
+// marketCaps returns the current snapshot, safe to read concurrently.
+func (s *server) marketCaps() map[string]marketcap.Info {
+	s.mcapMu.RLock()
+	defer s.mcapMu.RUnlock()
+	return s.mcaps
+}
+
+// refreshMarketCapsLoop seeds the snapshot from MySQL, then keeps it fresh.
+func (s *server) refreshMarketCapsLoop(ctx context.Context) {
+	if s.store != nil {
+		if caps, at, err := s.store.LoadMarketCaps(ctx); err != nil {
+			log.Printf("market caps: %v", err)
+		} else if len(caps) > 0 {
+			s.setMarketCaps(caps, at)
+			log.Printf("market caps: %d assets loaded from mysql (%s old)",
+				len(caps), time.Since(at).Round(time.Minute))
+		}
+	}
+
+	for {
+		s.mcapMu.RLock()
+		age := time.Since(s.mcapsAt)
+		have := len(s.mcaps)
+		s.mcapMu.RUnlock()
+
+		if have == 0 || age >= s.mcapTTL {
+			s.refreshMarketCaps(ctx)
+		}
+
+		// Re-check well before the TTL expires so the snapshot never goes stale
+		// while nobody is looking.
+		wait := s.mcapTTL / 4
+		if wait < time.Minute {
+			wait = time.Minute
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
+}
+
+func (s *server) refreshMarketCaps(ctx context.Context) {
+	log.Printf("market caps: refreshing %d pages from CoinGecko", s.mcapPages)
+	caps, err := s.mcapClient.Fetch(ctx, s.mcapPages, nil)
+	if err != nil {
+		log.Printf("market caps: refresh failed: %v", err)
+		return
+	}
+	s.setMarketCaps(caps, time.Now())
+	log.Printf("market caps: %d assets refreshed", len(caps))
+
+	if s.store != nil {
+		if err := s.store.SaveMarketCaps(ctx, caps); err != nil {
+			log.Printf("market caps: not cached: %v", err)
+		}
+	}
+}
+
+func (s *server) setMarketCaps(caps map[string]marketcap.Info, at time.Time) {
+	s.mcapMu.Lock()
+	defer s.mcapMu.Unlock()
+	s.mcaps = caps
+	s.mcapsAt = at
 }
 
 type cacheEntry struct {
@@ -375,6 +464,7 @@ func (s *server) configFrom(q map[string][]string) (scanner.Config, error) {
 		Thresholds:       scanner.DefaultThresholds(),
 		Workers:          s.workers,
 		MinConfirm:       1,
+		MarketCaps:       s.marketCaps(),
 	}
 
 	if v := get("quote"); v != "" {
@@ -401,6 +491,8 @@ func (s *server) configFrom(q map[string][]string) (scanner.Config, error) {
 	}
 	for _, f := range []numField{
 		{"min_volume", func(v float64) { cfg.MinQuoteVolume = v }},
+		{"min_mcap", func(v float64) { cfg.MinMarketCap = v }},
+		{"max_mcap", func(v float64) { cfg.MaxMarketCap = v }},
 		{"top", func(v float64) { cfg.TopN = int(v) }},
 		{"min_confirm", func(v float64) { cfg.MinConfirm = int(v) }},
 		{"rsi_period", func(v float64) { cfg.RSIPeriod = int(v) }},
@@ -434,6 +526,13 @@ func (s *server) configFrom(q map[string][]string) (scanner.Config, error) {
 			return cfg, err
 		}
 		cfg.Categories = cats
+	}
+	if v := get("tier"); v != "" {
+		tiers, err := marketcap.ParseTierList(v)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.Tiers = tiers
 	}
 	if v := get("sort"); v != "" {
 		mode, err := scanner.ParseSortMode(v)

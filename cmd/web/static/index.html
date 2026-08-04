@@ -61,10 +61,24 @@
     </div>
 
     <div class="field">
+      <label for="tier">Vốn hoá</label>
+      <select id="tier">
+        <option value="" selected>Tất cả</option>
+        <option value="large">Large — từ 10B</option>
+        <option value="mid">Mid — 1B đến 10B</option>
+        <option value="small">Small — 100M đến 1B</option>
+        <option value="micro">Micro — dưới 100M</option>
+        <option value="large,mid">Large + Mid</option>
+        <option value="unknown">Không có dữ liệu</option>
+      </select>
+    </div>
+
+    <div class="field">
       <label for="sort">Ưu tiên</label>
       <select id="sort">
         <option value="signal" selected>Tín hiệu mạnh trước</option>
         <option value="category">Coin nền tảng lên đầu</option>
+        <option value="mcap">Vốn hoá lớn lên đầu</option>
       </select>
     </div>
 

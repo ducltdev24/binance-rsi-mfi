@@ -8,12 +8,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 
 	"github.com/ducltdev24/binance-rsi-mfi/internal/binance"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/marketcap"
 )
 
 // DB is a MySQL-backed cache.
@@ -65,6 +67,18 @@ var schema = []string{
 		"trades BIGINT NOT NULL," +
 		"updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP," +
 		"PRIMARY KEY (symbol, interval_name, open_time)" +
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+
+	"CREATE TABLE IF NOT EXISTS market_caps (" +
+		"asset VARCHAR(32) NOT NULL," +
+		"coin_id VARCHAR(96) NOT NULL," +
+		"name VARCHAR(128) NOT NULL," +
+		"market_cap DOUBLE NOT NULL," +
+		"cap_rank INT NOT NULL," +
+		"fdv DOUBLE NOT NULL," +
+		"circulating DOUBLE NOT NULL," +
+		"updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP," +
+		"PRIMARY KEY (asset)" +
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
 
 	"CREATE TABLE IF NOT EXISTS scan_runs (" +
@@ -176,6 +190,81 @@ func (d *DB) saveKlineBatch(ctx context.Context, symbol, interval string, klines
 	return nil
 }
 
+// LoadMarketCaps returns every cached market cap keyed by asset ticker, plus
+// the age of the freshest row. A missing table row set returns a zero age and
+// an empty map, which callers treat as "needs a refresh".
+func (d *DB) LoadMarketCaps(ctx context.Context) (map[string]marketcap.Info, time.Time, error) {
+	const q = "SELECT asset, coin_id, name, market_cap, cap_rank, fdv, circulating, updated_at FROM market_caps"
+
+	rows, err := d.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("store: load market caps: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]marketcap.Info, 2048)
+	var newest time.Time
+	for rows.Next() {
+		var asset string
+		var info marketcap.Info
+		var updated time.Time
+		if err := rows.Scan(&asset, &info.ID, &info.Name, &info.MarketCap, &info.Rank, &info.FDV, &info.Circulating, &updated); err != nil {
+			return nil, time.Time{}, fmt.Errorf("store: scan market cap: %w", err)
+		}
+		out[asset] = info
+		if updated.After(newest) {
+			newest = updated
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, time.Time{}, fmt.Errorf("store: load market caps: %w", err)
+	}
+	return out, newest, nil
+}
+
+// SaveMarketCaps upserts the whole snapshot.
+func (d *DB) SaveMarketCaps(ctx context.Context, caps map[string]marketcap.Info) error {
+	assets := make([]string, 0, len(caps))
+	for asset := range caps {
+		assets = append(assets, asset)
+	}
+	sort.Strings(assets) // deterministic batches keep deadlocks unlikely
+
+	for start := 0; start < len(assets); start += batchSize {
+		end := start + batchSize
+		if end > len(assets) {
+			end = len(assets)
+		}
+		if err := d.saveMarketCapBatch(ctx, assets[start:end], caps); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *DB) saveMarketCapBatch(ctx context.Context, assets []string, caps map[string]marketcap.Info) error {
+	if len(assets) == 0 {
+		return nil
+	}
+	placeholders := make([]string, 0, len(assets))
+	args := make([]any, 0, len(assets)*7)
+	for _, asset := range assets {
+		info := caps[asset]
+		placeholders = append(placeholders, "(?,?,?,?,?,?,?)")
+		args = append(args, asset, info.ID, info.Name, info.MarketCap, info.Rank, info.FDV, info.Circulating)
+	}
+
+	q := "INSERT INTO market_caps (asset, coin_id, name, market_cap, cap_rank, fdv, circulating) VALUES " +
+		strings.Join(placeholders, ",") +
+		" ON DUPLICATE KEY UPDATE coin_id=VALUES(coin_id), name=VALUES(name), market_cap=VALUES(market_cap)," +
+		" cap_rank=VALUES(cap_rank), fdv=VALUES(fdv), circulating=VALUES(circulating)"
+
+	if _, err := d.db.ExecContext(ctx, q, args...); err != nil {
+		return fmt.Errorf("store: save market caps: %w", err)
+	}
+	return nil
+}
+
 // Run is one persisted scan, payload being the rendered JSON report.
 type Run struct {
 	ParamsKey string          `json:"params_key"`
@@ -251,9 +340,10 @@ func (d *DB) PruneRuns(ctx context.Context, keep int) error {
 
 // Stats summarises what is cached, for the startup log line.
 type Stats struct {
-	Klines int64
-	Pairs  int64
-	Runs   int64
+	Klines     int64
+	Pairs      int64
+	Runs       int64
+	MarketCaps int64
 }
 
 // Stats counts the cached rows.
@@ -264,6 +354,9 @@ func (d *DB) Stats(ctx context.Context) (Stats, error) {
 		return s, fmt.Errorf("store: stats: %w", err)
 	}
 	if err := d.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM scan_runs").Scan(&s.Runs); err != nil {
+		return s, fmt.Errorf("store: stats: %w", err)
+	}
+	if err := d.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM market_caps").Scan(&s.MarketCaps); err != nil {
 		return s, fmt.Errorf("store: stats: %w", err)
 	}
 	return s, nil

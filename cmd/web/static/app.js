@@ -35,6 +35,7 @@ function params() {
   q.set('side', $('side').value);
   q.set('sort', $('sort').value);
   if ($('category').value) q.set('category', $('category').value);
+  if ($('tier').value) q.set('tier', $('tier').value);
   q.set('min_confirm', $('minConfirm').value);
   q.set('min_volume', $('minVolume').value);
   q.set('top', $('top').value);
@@ -172,10 +173,19 @@ const CATEGORY_LABELS = {
   other: '—',
 };
 
+const TIER_LABELS = {
+  large: 'Large cap (≥ 10B)',
+  mid: 'Mid cap (1B–10B)',
+  small: 'Small cap (100M–1B)',
+  micro: 'Micro cap (< 100M)',
+  unknown: 'Không rõ',
+};
+
 const COLUMNS = [
   { key: '_rank', label: '#', sortable: false },
   { key: 'symbol', label: 'Cặp', sortable: true },
   { key: 'category', label: 'Nhóm', sortable: true },
+  { key: 'market_cap', label: 'Vốn hoá', sortable: true, num: true },
   { key: 'price', label: 'Giá', sortable: true, num: true },
   { key: 'change_pct_24h', label: '24h %', sortable: true, num: true },
   { key: 'quote_volume_24h', label: 'Vol 24h', sortable: true, num: true },
@@ -241,6 +251,15 @@ function renderBody(results, ivs) {
     const sector = document.createElement('td');
     sector.appendChild(pill(CATEGORY_LABELS[cat] || cat, 'cat cat-' + cat));
     tr.appendChild(sector);
+
+    const mcap = td(formatMarketCap(r.market_cap), 'num mcap');
+    if (r.tier && r.tier !== 'unknown') {
+      mcap.title = `${TIER_LABELS[r.tier] || r.tier}${r.market_cap_rank ? ` · hạng #${r.market_cap_rank}` : ''}`;
+      mcap.classList.add('tier-' + r.tier);
+    } else {
+      mcap.title = 'Không có dữ liệu vốn hoá (cổ phiếu token hoá hoặc coin ngoài top 2000)';
+    }
+    tr.appendChild(mcap);
 
     tr.appendChild(td(formatPrice(r.price), 'num'));
 
@@ -324,6 +343,12 @@ function formatPrice(p) {
   if (p >= 1) return p.toFixed(4);
   if (p >= 0.01) return p.toFixed(5);
   return p.toFixed(8);
+}
+
+function formatMarketCap(v) {
+  if (!v || v <= 0) return '–';
+  if (v >= 1e12) return (v / 1e12).toFixed(2) + 'T';
+  return formatVolume(v);
 }
 
 function formatVolume(v) {

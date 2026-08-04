@@ -15,6 +15,7 @@ import (
 	"github.com/ducltdev24/binance-rsi-mfi/internal/binance"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/category"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/indicator"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/marketcap"
 )
 
 // Config drives a scan.
@@ -27,6 +28,14 @@ type Config struct {
 	TopN             int                 // keep only the N most traded pairs (0 = no limit)
 	ExcludeStable    bool                // drop stablecoin/stablecoin pairs such as USDCUSDT
 	ExcludeLeveraged bool                // drop leveraged tokens such as BTCUPUSDT
+
+	// Market capitalisation, supplied by the caller (see internal/marketcap).
+	// Assets missing from the map get tier "unknown" and are only dropped when
+	// a market-cap filter is actually set.
+	MarketCaps   map[string]marketcap.Info
+	MinMarketCap float64          // 0 = no floor
+	MaxMarketCap float64          // 0 = no ceiling
+	Tiers        []marketcap.Tier // keep only these tiers (empty = all)
 
 	// Data.
 	Intervals  []string
@@ -70,6 +79,12 @@ type Market struct {
 	Price       float64           `json:"price"`
 	ChangePct   float64           `json:"change_pct_24h"`
 	QuoteVolume float64           `json:"quote_volume_24h"`
+
+	// MarketCap is 0 and Tier is "unknown" when no data was found for the
+	// base asset, which is normal for tokenised equities and obscure alts.
+	MarketCap     float64        `json:"market_cap"`
+	MarketCapRank int            `json:"market_cap_rank,omitempty"`
+	Tier          marketcap.Tier `json:"tier"`
 }
 
 // IntervalResult holds the indicator readings for one interval.
@@ -178,7 +193,7 @@ func (s *Scanner) Markets(ctx context.Context) ([]Market, error) {
 			if !ok {
 				return nil, fmt.Errorf("unknown symbol %q on this exchange", sym)
 			}
-			out = append(out, marketOf(si, stats[sym]))
+			out = append(out, s.marketOf(si, stats[sym]))
 		}
 		if len(out) == 0 {
 			return nil, errors.New("no valid symbols given")
@@ -206,7 +221,11 @@ func (s *Scanner) Markets(ctx context.Context) ([]Market, error) {
 		if !ok || t.QuoteVolume < s.cfg.MinQuoteVolume {
 			continue
 		}
-		out = append(out, marketOf(si, t))
+		m := s.marketOf(si, t)
+		if !s.wantedMarketCap(m) {
+			continue
+		}
+		out = append(out, m)
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("no %s pair passed the filters (min-volume=%.0f)", quote, s.cfg.MinQuoteVolume)
@@ -219,8 +238,8 @@ func (s *Scanner) Markets(ctx context.Context) ([]Market, error) {
 	return out, nil
 }
 
-func marketOf(si binance.SymbolInfo, t binance.Ticker24h) Market {
-	return Market{
+func (s *Scanner) marketOf(si binance.SymbolInfo, t binance.Ticker24h) Market {
+	m := Market{
 		Symbol:      si.Symbol,
 		Base:        si.BaseAsset,
 		Quote:       si.QuoteAsset,
@@ -228,7 +247,35 @@ func marketOf(si binance.SymbolInfo, t binance.Ticker24h) Market {
 		Price:       t.LastPrice,
 		ChangePct:   t.PriceChangePercent,
 		QuoteVolume: t.QuoteVolume,
+		Tier:        marketcap.Unknown,
 	}
+	if info, ok := s.cfg.MarketCaps[strings.ToUpper(si.BaseAsset)]; ok {
+		m.MarketCap = info.MarketCap
+		m.MarketCapRank = info.Rank
+		m.Tier = marketcap.TierOf(info.MarketCap)
+	}
+	return m
+}
+
+// wantedMarketCap applies the market-cap filters. Pairs with no data pass
+// unless a filter is actually configured, so the columns stay informative
+// without silently dropping half the market.
+func (s *Scanner) wantedMarketCap(m Market) bool {
+	if s.cfg.MinMarketCap > 0 && m.MarketCap < s.cfg.MinMarketCap {
+		return false
+	}
+	if s.cfg.MaxMarketCap > 0 && (m.MarketCap <= 0 || m.MarketCap > s.cfg.MaxMarketCap) {
+		return false
+	}
+	if len(s.cfg.Tiers) == 0 {
+		return true
+	}
+	for _, want := range s.cfg.Tiers {
+		if want == m.Tier {
+			return true
+		}
+	}
+	return false
 }
 
 // wantedCategory reports whether cat passes the configured filter. An empty
@@ -331,6 +378,8 @@ const (
 	// SortCategory puts every platform coin above everything else, however
 	// strong the other setups look.
 	SortCategory SortMode = "category"
+	// SortMarketCap ranks by market cap, biggest first.
+	SortMarketCap SortMode = "mcap"
 )
 
 // ParseSortMode converts a CLI or query value into a SortMode.
@@ -340,8 +389,10 @@ func ParseSortMode(s string) (SortMode, error) {
 		return SortSignal, nil
 	case SortCategory:
 		return SortCategory, nil
+	case SortMarketCap:
+		return SortMarketCap, nil
 	default:
-		return "", fmt.Errorf("unknown sort %q (want signal or category)", s)
+		return "", fmt.Errorf("unknown sort %q (want signal, category or mcap)", s)
 	}
 }
 
@@ -350,6 +401,9 @@ func lessFunc(rs []Result, mode SortMode) func(i, j int) bool {
 		a, b := rs[i], rs[j]
 		if mode == SortCategory && a.Category != b.Category {
 			return a.Category.Rank() < b.Category.Rank()
+		}
+		if mode == SortMarketCap && a.MarketCap != b.MarketCap {
+			return a.MarketCap > b.MarketCap
 		}
 		if a.Confirmations != b.Confirmations {
 			return a.Confirmations > b.Confirmations

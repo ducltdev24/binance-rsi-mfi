@@ -22,6 +22,7 @@ import (
 	"github.com/ducltdev24/binance-rsi-mfi/internal/binance"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/category"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/indicator"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/marketcap"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/report"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/scanner"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/store"
@@ -50,6 +51,13 @@ type options struct {
 	top              int
 	includeStable    bool
 	includeLeveraged bool
+
+	tiers        string
+	minMarketCap float64
+	maxMarketCap float64
+	mcapPages    int
+	mcapTTL      time.Duration
+	coingeckoKey string
 
 	workers    int
 	rps        float64
@@ -100,6 +108,12 @@ func run() error {
 	fs.StringVar(&o.sortBy, "sort", "signal", "ranking: signal (hits first, sector breaks ties) or category (platform coins first)")
 	fs.Float64Var(&o.minVolume, "min-volume", 0, "minimum 24h quote volume to include a pair (0 = every pair)")
 	fs.IntVar(&o.top, "top", 0, "keep only the N most traded pairs (0 = no limit)")
+	fs.StringVar(&o.tiers, "tier", "", "keep only these market cap tiers, comma separated: large, mid, small, micro, unknown")
+	fs.Float64Var(&o.minMarketCap, "min-mcap", 0, "minimum market cap in USD, e.g. 1e9 (0 = no floor)")
+	fs.Float64Var(&o.maxMarketCap, "max-mcap", 0, "maximum market cap in USD (0 = no ceiling)")
+	fs.IntVar(&o.mcapPages, "mcap-pages", 8, "CoinGecko pages of 250 coins to fetch when refreshing market caps")
+	fs.DurationVar(&o.mcapTTL, "mcap-ttl", 12*time.Hour, "how long cached market caps stay fresh (0 = never refresh, use whatever is cached)")
+	fs.StringVar(&o.coingeckoKey, "coingecko-key", os.Getenv("COINGECKO_API_KEY"), "CoinGecko demo API key, which lifts the free rate limit")
 	fs.BoolVar(&o.includeStable, "include-stable", false, "include stablecoin pairs such as USDCUSDT")
 	fs.BoolVar(&o.includeLeveraged, "include-leveraged", false, "include leveraged tokens such as BTCUPUSDT")
 
@@ -141,8 +155,9 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var db *store.DB
 	if o.mysqlDSN != "" {
-		db, err := store.Open(ctx, o.mysqlDSN)
+		db, err = store.Open(ctx, o.mysqlDSN)
 		if err != nil {
 			return err
 		}
@@ -152,9 +167,15 @@ func run() error {
 		cfg.OnCacheError = warnOnce()
 		if !o.quiet {
 			if st, err := db.Stats(ctx); err == nil {
-				fmt.Fprintf(os.Stderr, "mysql cache: %d candles for %d pairs\n", st.Klines, st.Pairs)
+				fmt.Fprintf(os.Stderr, "mysql cache: %d candles for %d pairs, %d market caps\n",
+					st.Klines, st.Pairs, st.MarketCaps)
 			}
 		}
+	}
+
+	cfg.MarketCaps, err = loadMarketCaps(ctx, o, db, cfg)
+	if err != nil {
+		return err
 	}
 
 	client := binance.New(
@@ -210,6 +231,10 @@ func (o options) build() (scanner.Config, report.Format, error) {
 	if err != nil {
 		return cfg, "", err
 	}
+	tiers, err := marketcap.ParseTierList(o.tiers)
+	if err != nil {
+		return cfg, "", err
+	}
 	intervals := splitList(o.intervals)
 	if len(intervals) == 0 {
 		return cfg, "", errors.New("-intervals must not be empty")
@@ -227,6 +252,9 @@ func (o options) build() (scanner.Config, report.Format, error) {
 		Quote:            o.quote,
 		Symbols:          splitList(o.symbols),
 		Categories:       categories,
+		Tiers:            tiers,
+		MinMarketCap:     o.minMarketCap,
+		MaxMarketCap:     o.maxMarketCap,
 		MinQuoteVolume:   o.minVolume,
 		TopN:             o.top,
 		ExcludeStable:    !o.includeStable,
@@ -308,6 +336,71 @@ func cycle(ctx context.Context, sc *scanner.Scanner, o options, cfg scanner.Conf
 	}
 	fmt.Fprintf(os.Stderr, "%d result(s) written to %s\n", len(results), o.out)
 	return nil
+}
+
+// loadMarketCaps resolves the market cap snapshot for this run.
+//
+// With MySQL the snapshot is cached and only refetched once per -mcap-ttl.
+// Without it there is nowhere to cache, and CoinGecko's free tier takes about
+// two minutes for the full list, so the fetch only happens when a market-cap
+// filter or sort actually needs the numbers.
+func loadMarketCaps(ctx context.Context, o options, db *store.DB, cfg scanner.Config) (map[string]marketcap.Info, error) {
+	needed := len(cfg.Tiers) > 0 || cfg.MinMarketCap > 0 || cfg.MaxMarketCap > 0 || cfg.Sort == scanner.SortMarketCap
+
+	var cached map[string]marketcap.Info
+	var age time.Time
+	if db != nil {
+		var err error
+		cached, age, err = db.LoadMarketCaps(ctx)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "market caps unavailable:", err)
+			cached = nil
+		}
+	}
+
+	fresh := len(cached) > 0 && o.mcapTTL > 0 && time.Since(age) < o.mcapTTL
+	switch {
+	case fresh:
+		return cached, nil
+	case o.mcapTTL == 0:
+		// Refresh disabled: use whatever is cached, even if it is old.
+		return cached, nil
+	case db == nil && !needed:
+		if !o.quiet {
+			fmt.Fprintln(os.Stderr, "market caps skipped (no -mysql to cache them); pass -tier/-min-mcap or -sort mcap to fetch anyway")
+		}
+		return nil, nil
+	}
+
+	if !o.quiet {
+		fmt.Fprintf(os.Stderr, "fetching market caps from CoinGecko (%d pages)...\n", o.mcapPages)
+	}
+	cg := marketcap.New(marketcap.WithAPIKey(o.coingeckoKey))
+	onPage := func(done, total int) {}
+	if !o.quiet {
+		onPage = func(done, total int) { fmt.Fprintf(os.Stderr, "\r  page %d/%d", done, total) }
+	}
+
+	caps, err := cg.Fetch(ctx, o.mcapPages, onPage)
+	if !o.quiet {
+		fmt.Fprintln(os.Stderr)
+	}
+	if err != nil {
+		// A CoinGecko outage must not block the scan unless the run depends on
+		// the numbers.
+		if needed && len(cached) == 0 {
+			return nil, fmt.Errorf("market cap filter requested but CoinGecko failed: %w", err)
+		}
+		fmt.Fprintln(os.Stderr, "market caps not refreshed:", err)
+		return cached, nil
+	}
+
+	if db != nil {
+		if err := db.SaveMarketCaps(ctx, caps); err != nil {
+			fmt.Fprintln(os.Stderr, "market caps not cached:", err)
+		}
+	}
+	return caps, nil
 }
 
 // warnOnce reports the first cache failure and stays quiet afterwards: when

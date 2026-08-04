@@ -14,6 +14,7 @@ import (
 	"github.com/ducltdev24/binance-rsi-mfi/internal/binance"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/category"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/indicator"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/marketcap"
 )
 
 // fakeBinance serves the three endpoints the scanner uses. FALLUSDT prints a
@@ -254,6 +255,104 @@ func TestCategoryFilterAndPriority(t *testing.T) {
 	}
 }
 
+func TestMarketCapEnrichmentAndFilters(t *testing.T) {
+	caps := map[string]marketcap.Info{
+		"RISE": {ID: "rise", MarketCap: 25e9, Rank: 3},   // large
+		"FALL": {ID: "fall", MarketCap: 250e6, Rank: 90}, // small
+		// NEW is deliberately absent: unknown tier.
+	}
+
+	t.Run("markets are enriched", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.MarketCaps = caps
+		sc := newTestScanner(t, cfg)
+
+		markets, err := sc.Markets(context.Background())
+		if err != nil {
+			t.Fatalf("Markets: %v", err)
+		}
+		got := map[string]marketcap.Tier{}
+		for _, m := range markets {
+			got[m.Symbol] = m.Tier
+		}
+		want := map[string]marketcap.Tier{
+			"RISEUSDT": marketcap.Large,
+			"FALLUSDT": marketcap.Small,
+			"NEWUSDT":  marketcap.Unknown,
+		}
+		for sym, tier := range want {
+			if got[sym] != tier {
+				t.Errorf("%s: got tier %q, want %q", sym, got[sym], tier)
+			}
+		}
+	})
+
+	t.Run("tier filter", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.MarketCaps = caps
+		cfg.Tiers = []marketcap.Tier{marketcap.Large}
+		sc := newTestScanner(t, cfg)
+
+		markets, err := sc.Markets(context.Background())
+		if err != nil {
+			t.Fatalf("Markets: %v", err)
+		}
+		if len(markets) != 1 || markets[0].Symbol != "RISEUSDT" {
+			t.Fatalf("got %+v, want only RISEUSDT", markets)
+		}
+	})
+
+	t.Run("min and max cap", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.MarketCaps = caps
+		cfg.MinMarketCap = 100e6
+		cfg.MaxMarketCap = 1e9
+		sc := newTestScanner(t, cfg)
+
+		markets, err := sc.Markets(context.Background())
+		if err != nil {
+			t.Fatalf("Markets: %v", err)
+		}
+		if len(markets) != 1 || markets[0].Symbol != "FALLUSDT" {
+			t.Fatalf("got %+v, want only FALLUSDT", markets)
+		}
+	})
+
+	t.Run("pairs without data survive when no cap filter is set", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.MarketCaps = caps
+		sc := newTestScanner(t, cfg)
+
+		markets, err := sc.Markets(context.Background())
+		if err != nil {
+			t.Fatalf("Markets: %v", err)
+		}
+		for _, m := range markets {
+			if m.Symbol == "NEWUSDT" {
+				return
+			}
+		}
+		t.Error("NEWUSDT should not be dropped just for lacking market cap data")
+	})
+
+	t.Run("a max cap drops unknowns", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.MarketCaps = caps
+		cfg.MaxMarketCap = 1e12
+		sc := newTestScanner(t, cfg)
+
+		markets, err := sc.Markets(context.Background())
+		if err != nil {
+			t.Fatalf("Markets: %v", err)
+		}
+		for _, m := range markets {
+			if m.Symbol == "NEWUSDT" {
+				t.Error("an unknown market cap cannot satisfy a ceiling")
+			}
+		}
+	})
+}
+
 func TestSortModes(t *testing.T) {
 	platform := Result{
 		Market:        Market{Symbol: "SOLUSDT", Category: category.Platform, QuoteVolume: 10},
@@ -280,6 +379,19 @@ func TestSortModes(t *testing.T) {
 		sortResults(rs, SortCategory)
 		want := []string{"ADAUSDT", "SOLUSDT", "PEPEUSDT"}
 		assertOrder(t, rs, want)
+	})
+
+	t.Run("mcap ranks by market cap", func(t *testing.T) {
+		big := platform
+		big.MarketCap = 90e9
+		mid := otherPlatform
+		mid.MarketCap = 20e9
+		small := meme
+		small.MarketCap = 1e9
+
+		rs := []Result{small, mid, big}
+		sortResults(rs, SortMarketCap)
+		assertOrder(t, rs, []string{"SOLUSDT", "ADAUSDT", "PEPEUSDT"})
 	})
 }
 

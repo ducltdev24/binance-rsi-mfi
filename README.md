@@ -181,11 +181,11 @@ go run ./cmd/scanner -base-url https://data-api.binance.vision
 Binance 2026-08-04 09:12:33 scan  |  RSI(14,wilder) 30/70  MFI(14) 20/80  |  intervals: 15m, 1h, 4h, 1d
 312 pair(s) scanned in 21.4s, 7 matched
 
-#  PAIR       SECTOR    PRICE      24H%    VOL24H   BIAS   HITS  15m RSI/MFI   1h RSI/MFI    4h RSI/MFI    1d RSI/MFI
--  -          -         -          -       -        -      -     -             -             -             -
-1  ARBUSDT    platform  0.4213     -9.44   88.4M    LONG   3/4   24.8/12.1 L!  27.3/18.9 L!  29.9/22.4 L   41.2/38.0
-2  SUIUSDT    platform  2.8140     -6.10   210.1M   LONG   2/4   28.1/19.3 L!  31.5/17.8 L   44.0/40.2     52.7/49.1
-3  PEPEUSDT   meme      0.00000912 +12.30  145.7M   SHORT  2/4   78.9/86.1 S!  72.4/74.0 S   61.0/58.3     55.5/51.2
+#  PAIR       SECTOR    MCAP   TIER   PRICE      24H%    VOL24H   BIAS   HITS  15m RSI/MFI   1h RSI/MFI    4h RSI/MFI    1d RSI/MFI
+-  -          -         -      -      -          -       -        -      -     -             -             -             -
+1  ARBUSDT    platform  1.42B  mid    0.4213     -9.44   88.4M    LONG   3/4   24.8/12.1 L!  27.3/18.9 L!  29.9/22.4 L   41.2/38.0
+2  SUIUSDT    platform  9.80B  mid    2.8140     -6.10   210.1M   LONG   2/4   28.1/19.3 L!  31.5/17.8 L   44.0/40.2     52.7/49.1
+3  PEPEUSDT   meme      3.84B  mid    0.00000912 +12.30  145.7M   SHORT  2/4   78.9/86.1 S!  72.4/74.0 S   61.0/58.3     55.5/51.2
 
 Legend: value is RSI/MFI on that interval.
   L  = oversold (long bias)      L! = RSI and MFI both oversold
@@ -195,6 +195,40 @@ Legend: value is RSI/MFI on that interval.
 ```
 
 Kết quả được sắp xếp theo: số khung xác nhận → nhóm coin → điểm mạnh tín hiệu → volume 24h.
+
+---
+
+## Vốn hoá
+
+Binance không có dữ liệu supply nên vốn hoá lấy từ **CoinGecko** (free tier, không cần key), khớp theo ticker và ưu tiên coin có hạng cao nhất khi trùng ticker. Lấy top 2000 coin (`-mcap-pages 8`) phủ được **411/463** cặp; 52 cặp còn lại nằm ngoài top 2000 và mang tier `unknown`.
+
+Phân bổ hiện tại: micro 295, small 81, unknown 52, mid 28, large 7.
+
+| Tier | Ngưỡng |
+|---|---|
+| `large` | ≥ 10B |
+| `mid` | 1B – 10B |
+| `small` | 100M – 1B |
+| `micro` | < 100M |
+| `unknown` | không có dữ liệu |
+
+Lọc bằng `-tier`, hoặc chính xác hơn bằng `-min-mcap` / `-max-mcap`:
+
+```bash
+docker compose --project-directory D:/MP/binance-rsi-mfi run --rm scanner -tier large,mid -intervals 1h,4h
+```
+
+```bash
+docker compose --project-directory D:/MP/binance-rsi-mfi run --rm scanner -min-mcap 1e9 -sort mcap
+```
+
+Cặp không có dữ liệu vốn hoá **không bị loại** khi chưa đặt bộ lọc nào — cột vẫn hiện `–` để bạn biết là thiếu dữ liệu chứ không phải vốn hoá bằng 0. Nhưng `-max-mcap` thì loại chúng, vì không có số thì không thể chứng minh nằm dưới trần.
+
+**Rate limit:** free tier CoinGecko chịu được khoảng 3 request/phút, nên 8 trang mất ~2 phút. Kết quả cache vào MySQL, mặc định 12 tiếng mới lấy lại (`-mcap-ttl`). Có [demo key miễn phí](https://www.coingecko.com/en/api) thì truyền `-coingecko-key` hoặc `COINGECKO_API_KEY` để rút xuống ~20 giây.
+
+Web **không bao giờ bị chặn** vì việc này: vốn hoá được nạp từ MySQL lúc khởi động và refresh trong goroutine nền, scan chạy ngay với dữ liệu đang có. CLI thì refresh đồng bộ khi cache hết hạn — nếu chạy CLI **không có MySQL** thì vốn hoá bị bỏ qua (cột hiện `–`) trừ khi bạn thực sự dùng `-tier`/`-min-mcap`/`-max-mcap`/`-sort mcap`, để không phải chờ 2 phút chỉ để hiển thị thêm một cột.
+
+Lưu ý về cổ phiếu token hoá: CoinGecko có niêm yết chính các token bStocks, nên `TSLAB` ra "Tesla (bStocks Tokenized Stock)" ≈ 12.6M — đó là vốn hoá của **token on-chain**, không phải vốn hoá cổ phiếu Tesla.
 
 ---
 
@@ -268,7 +302,12 @@ Mặc định `-closed-only=true`: **bỏ qua cây nến đang chạy**, chỉ t
 | `-quote` | `USDT` | Quote asset cần quét |
 | `-symbols` | | Danh sách cặp cụ thể, bỏ qua bộ lọc thị trường |
 | `-category` | | Lọc theo nhóm: `platform`, `defi`, `infra`, `ai`, `gaming`, `meme`, `stock`, `other` |
-| `-sort` | `signal` | `signal` (tín hiệu trước) hoặc `category` (coin nền tảng trước) |
+| `-sort` | `signal` | `signal` (tín hiệu trước), `category` (coin nền tảng trước) hoặc `mcap` (vốn hoá lớn trước) |
+| `-tier` | | Lọc vốn hoá: `large`, `mid`, `small`, `micro`, `unknown` |
+| `-min-mcap` / `-max-mcap` | `0` | Vốn hoá tối thiểu / tối đa (USD), ví dụ `1e9` |
+| `-mcap-pages` | `8` | Số trang CoinGecko (250 coin/trang) khi refresh |
+| `-mcap-ttl` | `12h` | Vốn hoá cache bao lâu (0 = không bao giờ lấy lại) |
+| `-coingecko-key` | `$COINGECKO_API_KEY` | Demo key CoinGecko, nới rate limit |
 | `-intervals` | `15m,1h,4h,1d` | Các khung thời gian |
 | `-klines` | `200` | Số nến tải mỗi khung (tối đa 1000) |
 | `-closed-only` | `true` | Bỏ nến đang hình thành |
@@ -302,6 +341,7 @@ cmd/web/static/            dashboard: HTML/CSS/JS thuần, nhúng bằng go:embe
 internal/binance/          client REST read-only + rate limiter + retry
 internal/indicator/        RSI (Wilder/SMA) và MFI, trả về full series
 internal/category/         phân nhóm base asset, thứ tự ưu tiên
+internal/marketcap/        client CoinGecko, phân tier vốn hoá
 internal/scanner/          chọn thị trường, quét song song, chấm điểm tín hiệu
 internal/store/            cache nến + lịch sử quét trên MySQL
 internal/report/           render table / JSON / CSV
