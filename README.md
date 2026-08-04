@@ -181,11 +181,11 @@ go run ./cmd/scanner -base-url https://data-api.binance.vision
 Binance 2026-08-04 09:12:33 scan  |  RSI(14,wilder) 30/70  MFI(14) 20/80  |  intervals: 15m, 1h, 4h, 1d
 312 pair(s) scanned in 21.4s, 7 matched
 
-#  PAIR       SECTOR    MCAP   TIER   PRICE      24H%    VOL24H   BIAS   HITS  15m RSI/MFI   1h RSI/MFI    4h RSI/MFI    1d RSI/MFI
--  -          -         -      -      -          -       -        -      -     -             -             -             -
-1  ARBUSDT    platform  1.42B  mid    0.4213     -9.44   88.4M    LONG   3/4   24.8/12.1 L!  27.3/18.9 L!  29.9/22.4 L   41.2/38.0
-2  SUIUSDT    platform  9.80B  mid    2.8140     -6.10   210.1M   LONG   2/4   28.1/19.3 L!  31.5/17.8 L   44.0/40.2     52.7/49.1
-3  PEPEUSDT   meme      3.84B  mid    0.00000912 +12.30  145.7M   SHORT  2/4   78.9/86.1 S!  72.4/74.0 S   61.0/58.3     55.5/51.2
+#  PAIR       SECTOR    MCAP   TIER   LISTED      AGE          PRICE      24H%    VOL24H   BIAS   HITS  15m RSI/MFI   1h RSI/MFI    4h RSI/MFI    1d RSI/MFI
+-  -          -         -      -      -           -            -          -       -        -      -     -             -             -             -
+1  ARBUSDT    platform  1.42B  mid    2023-03-23  established  0.4213     -9.44   88.4M    LONG   3/4   24.8/12.1 L!  27.3/18.9 L!  29.9/22.4 L   41.2/38.0
+2  SUIUSDT    platform  9.80B  mid    2023-05-03  established  2.8140     -6.10   210.1M   LONG   2/4   28.1/19.3 L!  31.5/17.8 L   44.0/40.2     52.7/49.1
+3  PEPEUSDT   meme      3.84B  mid    2023-05-05  established  0.00000912 +12.30  145.7M   SHORT  2/4   78.9/86.1 S!  72.4/74.0 S   61.0/58.3     55.5/51.2
 
 Legend: value is RSI/MFI on that interval.
   L  = oversold (long bias)      L! = RSI and MFI both oversold
@@ -195,6 +195,36 @@ Legend: value is RSI/MFI on that interval.
 ```
 
 Kết quả được sắp xếp theo: số khung xác nhận → nhóm coin → điểm mạnh tín hiệu → volume 24h.
+
+---
+
+## Ngày niêm yết — coin mới vs coin cũ
+
+Binance không có field ngày niêm yết, nhưng **cây nến đầu tiên của mỗi cặp chính là ngày đó** — và nó không bao giờ đổi, nên cache vĩnh viễn. BTCUSDT ra `2017-08-17` (ngày Binance mở cửa), NVDABUSDT ra `2026-06-11`.
+
+Phân bổ hiện tại trên 463 cặp: veteran 216, established 127, new 62, recent 58.
+
+| Class | Tuổi |
+|---|---|
+| `new` | dưới 90 ngày |
+| `recent` | 90 ngày – 1 năm |
+| `established` | 1 – 3 năm |
+| `veteran` | trên 3 năm |
+| `unknown` | chưa lấy được ngày |
+
+```bash
+docker compose --project-directory D:/MP/binance-rsi-mfi run --rm scanner -age new,recent -sort listed
+```
+
+```bash
+docker compose --project-directory D:/MP/binance-rsi-mfi run --rm scanner -age established,veteran -intervals 1h,4h
+```
+
+Cần chính xác hơn thì `-listed-after 2025-01-01` / `-listed-before` (YYYY-MM-DD). Thêm `-sort listed` để cặp niêm yết mới nhất lên đầu. Web có dropdown **Tuổi niêm yết** với hai lựa chọn gộp sẵn "Coin mới (dưới 1 năm)" và "Coin cũ (trên 1 năm)", cùng cột `Niêm yết`.
+
+**Chi phí:** một request cho mỗi cặp (nến `1d` đầu tiên, `limit=1`), tức 463 request cho lần đầu — chạy song song nên chỉ thêm ~20 giây. Sau đó đọc từ MySQL: lần quét sau chỉ mất **557ms**. Cặp mới lên sàn được resolve dần, không phải quét lại từ đầu.
+
+Vì tốn request nên ngày niêm yết **chỉ được lấy khi có MySQL để cache**, hoặc khi bạn thực sự dùng `-age`/`-listed-after`/`-listed-before`/`-sort listed`. Chạy CLI không có MySQL và không lọc thì cột hiện `–`.
 
 ---
 
@@ -302,7 +332,9 @@ Mặc định `-closed-only=true`: **bỏ qua cây nến đang chạy**, chỉ t
 | `-quote` | `USDT` | Quote asset cần quét |
 | `-symbols` | | Danh sách cặp cụ thể, bỏ qua bộ lọc thị trường |
 | `-category` | | Lọc theo nhóm: `platform`, `defi`, `infra`, `ai`, `gaming`, `meme`, `stock`, `other` |
-| `-sort` | `signal` | `signal` (tín hiệu trước), `category` (coin nền tảng trước) hoặc `mcap` (vốn hoá lớn trước) |
+| `-sort` | `signal` | `signal` (tín hiệu trước), `category` (coin nền tảng trước), `mcap` (vốn hoá lớn trước) hoặc `listed` (niêm yết mới nhất trước) |
+| `-age` | | Lọc tuổi niêm yết: `new`, `recent`, `established`, `veteran`, `unknown` |
+| `-listed-after` / `-listed-before` | | Niêm yết từ / trước ngày (YYYY-MM-DD) |
 | `-tier` | | Lọc vốn hoá: `large`, `mid`, `small`, `micro`, `unknown` |
 | `-min-mcap` / `-max-mcap` | `0` | Vốn hoá tối thiểu / tối đa (USD), ví dụ `1e9` |
 | `-mcap-pages` | `8` | Số trang CoinGecko (250 coin/trang) khi refresh |
@@ -342,6 +374,7 @@ internal/binance/          client REST read-only + rate limiter + retry
 internal/indicator/        RSI (Wilder/SMA) và MFI, trả về full series
 internal/category/         phân nhóm base asset, thứ tự ưu tiên
 internal/marketcap/        client CoinGecko, phân tier vốn hoá
+internal/listing/          phân loại tuổi niêm yết
 internal/scanner/          chọn thị trường, quét song song, chấm điểm tín hiệu
 internal/store/            cache nến + lịch sử quét trên MySQL
 internal/report/           render table / JSON / CSV

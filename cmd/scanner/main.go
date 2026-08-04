@@ -22,6 +22,7 @@ import (
 	"github.com/ducltdev24/binance-rsi-mfi/internal/binance"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/category"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/indicator"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/listing"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/marketcap"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/report"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/scanner"
@@ -52,6 +53,9 @@ type options struct {
 	includeStable    bool
 	includeLeveraged bool
 
+	ages         string
+	listedAfter  string
+	listedBefore string
 	tiers        string
 	minMarketCap float64
 	maxMarketCap float64
@@ -108,6 +112,9 @@ func run() error {
 	fs.StringVar(&o.sortBy, "sort", "signal", "ranking: signal (hits first, sector breaks ties) or category (platform coins first)")
 	fs.Float64Var(&o.minVolume, "min-volume", 0, "minimum 24h quote volume to include a pair (0 = every pair)")
 	fs.IntVar(&o.top, "top", 0, "keep only the N most traded pairs (0 = no limit)")
+	fs.StringVar(&o.ages, "age", "", "keep only these listing ages, comma separated: new (<90d), recent (<1y), established (<3y), veteran, unknown")
+	fs.StringVar(&o.listedAfter, "listed-after", "", "keep pairs listed on or after this date (YYYY-MM-DD)")
+	fs.StringVar(&o.listedBefore, "listed-before", "", "keep pairs listed before this date (YYYY-MM-DD)")
 	fs.StringVar(&o.tiers, "tier", "", "keep only these market cap tiers, comma separated: large, mid, small, micro, unknown")
 	fs.Float64Var(&o.minMarketCap, "min-mcap", 0, "minimum market cap in USD, e.g. 1e9 (0 = no floor)")
 	fs.Float64Var(&o.maxMarketCap, "max-mcap", 0, "maximum market cap in USD (0 = no ceiling)")
@@ -164,11 +171,12 @@ func run() error {
 		defer db.Close()
 
 		cfg.Cache = db
+		cfg.Listings = db
 		cfg.OnCacheError = warnOnce()
 		if !o.quiet {
 			if st, err := db.Stats(ctx); err == nil {
-				fmt.Fprintf(os.Stderr, "mysql cache: %d candles for %d pairs, %d market caps\n",
-					st.Klines, st.Pairs, st.MarketCaps)
+				fmt.Fprintf(os.Stderr, "mysql cache: %d candles for %d pairs, %d market caps, %d listing dates\n",
+					st.Klines, st.Pairs, st.MarketCaps, st.Listings)
 			}
 		}
 	}
@@ -235,6 +243,18 @@ func (o options) build() (scanner.Config, report.Format, error) {
 	if err != nil {
 		return cfg, "", err
 	}
+	ages, err := listing.ParseList(o.ages)
+	if err != nil {
+		return cfg, "", err
+	}
+	listedAfter, err := listing.ParseDate(o.listedAfter)
+	if err != nil {
+		return cfg, "", err
+	}
+	listedBefore, err := listing.ParseDate(o.listedBefore)
+	if err != nil {
+		return cfg, "", err
+	}
 	intervals := splitList(o.intervals)
 	if len(intervals) == 0 {
 		return cfg, "", errors.New("-intervals must not be empty")
@@ -255,6 +275,9 @@ func (o options) build() (scanner.Config, report.Format, error) {
 		Tiers:            tiers,
 		MinMarketCap:     o.minMarketCap,
 		MaxMarketCap:     o.maxMarketCap,
+		AgeClasses:       ages,
+		ListedAfter:      listedAfter,
+		ListedBefore:     listedBefore,
 		MinQuoteVolume:   o.minVolume,
 		TopN:             o.top,
 		ExcludeStable:    !o.includeStable,

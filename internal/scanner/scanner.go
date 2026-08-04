@@ -15,6 +15,7 @@ import (
 	"github.com/ducltdev24/binance-rsi-mfi/internal/binance"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/category"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/indicator"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/listing"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/marketcap"
 )
 
@@ -36,6 +37,13 @@ type Config struct {
 	MinMarketCap float64          // 0 = no floor
 	MaxMarketCap float64          // 0 = no ceiling
 	Tiers        []marketcap.Tier // keep only these tiers (empty = all)
+
+	// Listing age. Dates are resolved from each pair's first candle and
+	// cached, since they never change.
+	Listings     ListingCache    // optional; enables the LISTED column
+	AgeClasses   []listing.Class // keep only these age buckets (empty = all)
+	ListedAfter  time.Time       // keep pairs listed on or after this date
+	ListedBefore time.Time       // keep pairs listed before this date
 
 	// Data.
 	Intervals  []string
@@ -70,6 +78,12 @@ type KlineCache interface {
 	SaveKlines(ctx context.Context, symbol, interval string, klines []binance.Kline) error
 }
 
+// ListingCache stores listing dates permanently. Implemented by internal/store.
+type ListingCache interface {
+	LoadListings(ctx context.Context) (map[string]time.Time, error)
+	SaveListings(ctx context.Context, listed map[string]time.Time) error
+}
+
 // Market is a tradable pair plus its 24h stats.
 type Market struct {
 	Symbol      string            `json:"symbol"`
@@ -85,6 +99,11 @@ type Market struct {
 	MarketCap     float64        `json:"market_cap"`
 	MarketCapRank int            `json:"market_cap_rank,omitempty"`
 	Tier          marketcap.Tier `json:"tier"`
+
+	// ListedAt is the open time of the pair's first candle; zero when listing
+	// dates were not resolved for this run.
+	ListedAt time.Time     `json:"listed_at,omitempty"`
+	Age      listing.Class `json:"age"`
 }
 
 // IntervalResult holds the indicator readings for one interval.
@@ -235,6 +254,15 @@ func (s *Scanner) Markets(ctx context.Context) ([]Market, error) {
 	if s.cfg.TopN > 0 && len(out) > s.cfg.TopN {
 		out = out[:s.cfg.TopN]
 	}
+
+	// Listing dates come last: they cost a request per pair, so resolve them
+	// only for the pairs that survived every cheaper filter.
+	if s.needsListings() {
+		return s.applyListings(ctx, out)
+	}
+	for i := range out {
+		out[i].Age = listing.UnknownAge
+	}
 	return out, nil
 }
 
@@ -248,6 +276,7 @@ func (s *Scanner) marketOf(si binance.SymbolInfo, t binance.Ticker24h) Market {
 		ChangePct:   t.PriceChangePercent,
 		QuoteVolume: t.QuoteVolume,
 		Tier:        marketcap.Unknown,
+		Age:         listing.UnknownAge,
 	}
 	if info, ok := s.cfg.MarketCaps[strings.ToUpper(si.BaseAsset)]; ok {
 		m.MarketCap = info.MarketCap
@@ -255,6 +284,168 @@ func (s *Scanner) marketOf(si binance.SymbolInfo, t binance.Ticker24h) Market {
 		m.Tier = marketcap.TierOf(info.MarketCap)
 	}
 	return m
+}
+
+// needsListings reports whether this run has to resolve listing dates. They
+// cost one request per pair the first time, so they are only fetched when a
+// cache makes that a one-off, or when the run actually filters on them.
+func (s *Scanner) needsListings() bool {
+	return s.cfg.Listings != nil ||
+		len(s.cfg.AgeClasses) > 0 ||
+		!s.cfg.ListedAfter.IsZero() ||
+		!s.cfg.ListedBefore.IsZero() ||
+		s.cfg.Sort == SortListed
+}
+
+// applyListings fills in ListedAt and Age, then drops the pairs the age
+// filters exclude.
+func (s *Scanner) applyListings(ctx context.Context, markets []Market) ([]Market, error) {
+	dates, err := s.resolveListings(ctx, markets)
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now()
+	out := markets[:0]
+	for _, m := range markets {
+		if at, ok := dates[m.Symbol]; ok {
+			m.ListedAt = at
+		}
+		m.Age = listing.ClassOf(m.ListedAt, now)
+		if s.wantedAge(m) {
+			out = append(out, m)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no pair passed the listing age filters")
+	}
+	return out, nil
+}
+
+func (s *Scanner) wantedAge(m Market) bool {
+	// A pair with no resolved date cannot satisfy a date boundary.
+	if !s.cfg.ListedAfter.IsZero() && (m.ListedAt.IsZero() || m.ListedAt.Before(s.cfg.ListedAfter)) {
+		return false
+	}
+	if !s.cfg.ListedBefore.IsZero() && (m.ListedAt.IsZero() || !m.ListedAt.Before(s.cfg.ListedBefore)) {
+		return false
+	}
+	if len(s.cfg.AgeClasses) == 0 {
+		return true
+	}
+	for _, want := range s.cfg.AgeClasses {
+		if want == m.Age {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveListings returns the listing date of every market, reading the cache
+// first and asking Binance only for the ones missing from it.
+func (s *Scanner) resolveListings(ctx context.Context, markets []Market) (map[string]time.Time, error) {
+	known := map[string]time.Time{}
+	if s.cfg.Listings != nil {
+		cached, err := s.cfg.Listings.LoadListings(ctx)
+		if err != nil {
+			s.cacheError(err)
+		} else {
+			known = cached
+		}
+	}
+
+	var missing []string
+	for _, m := range markets {
+		if _, ok := known[m.Symbol]; !ok {
+			missing = append(missing, m.Symbol)
+		}
+	}
+	if len(missing) == 0 {
+		return known, nil
+	}
+
+	fetched, err := s.fetchListings(ctx, missing)
+	if err != nil {
+		return nil, err
+	}
+	if len(fetched) > 0 && s.cfg.Listings != nil {
+		if err := s.cfg.Listings.SaveListings(ctx, fetched); err != nil {
+			s.cacheError(err)
+		}
+	}
+	for symbol, at := range fetched {
+		known[symbol] = at
+	}
+	return known, nil
+}
+
+// fetchListings asks for the single oldest daily candle of each symbol; its
+// open time is the listing date.
+func (s *Scanner) fetchListings(ctx context.Context, symbols []string) (map[string]time.Time, error) {
+	type found struct {
+		symbol string
+		at     time.Time
+	}
+
+	jobs := make(chan string)
+	results := make(chan found)
+
+	var wg sync.WaitGroup
+	for i := 0; i < s.cfg.Workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for symbol := range jobs {
+				// A startTime of 1ms past the epoch asks Binance to start at
+				// the beginning of time, so the single candle it returns is
+				// the oldest that exists. (0 would mean "most recent".)
+				klines, err := s.client.KlinesFrom(ctx, symbol, "1d", 1, 1)
+				at := time.Time{}
+				if err == nil && len(klines) > 0 {
+					at = klines[0].OpenTime.UTC()
+				}
+				select {
+				case results <- found{symbol: symbol, at: at}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
+
+	go func() {
+		defer close(jobs)
+		for _, symbol := range symbols {
+			select {
+			case jobs <- symbol:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	out := make(map[string]time.Time, len(symbols))
+	done := 0
+	for r := range results {
+		done++
+		if s.cfg.Progress != nil {
+			s.cfg.Progress(done, len(symbols), "listing "+r.symbol)
+		}
+		// A symbol whose date could not be read is left out rather than
+		// cached as zero, so a later run retries it.
+		if !r.at.IsZero() {
+			out[r.symbol] = r.at
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // wantedMarketCap applies the market-cap filters. Pairs with no data pass
@@ -380,6 +571,8 @@ const (
 	SortCategory SortMode = "category"
 	// SortMarketCap ranks by market cap, biggest first.
 	SortMarketCap SortMode = "mcap"
+	// SortListed ranks by listing date, newest first.
+	SortListed SortMode = "listed"
 )
 
 // ParseSortMode converts a CLI or query value into a SortMode.
@@ -391,8 +584,10 @@ func ParseSortMode(s string) (SortMode, error) {
 		return SortCategory, nil
 	case SortMarketCap:
 		return SortMarketCap, nil
+	case SortListed:
+		return SortListed, nil
 	default:
-		return "", fmt.Errorf("unknown sort %q (want signal, category or mcap)", s)
+		return "", fmt.Errorf("unknown sort %q (want signal, category, mcap or listed)", s)
 	}
 }
 
@@ -404,6 +599,13 @@ func lessFunc(rs []Result, mode SortMode) func(i, j int) bool {
 		}
 		if mode == SortMarketCap && a.MarketCap != b.MarketCap {
 			return a.MarketCap > b.MarketCap
+		}
+		if mode == SortListed && !a.ListedAt.Equal(b.ListedAt) {
+			// Newest listing first; pairs with no date sink to the bottom.
+			if a.ListedAt.IsZero() || b.ListedAt.IsZero() {
+				return !a.ListedAt.IsZero()
+			}
+			return a.ListedAt.After(b.ListedAt)
 		}
 		if a.Confirmations != b.Confirmations {
 			return a.Confirmations > b.Confirmations

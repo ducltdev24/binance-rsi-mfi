@@ -88,7 +88,7 @@ func renderJSON(w io.Writer, results []scanner.Result, meta Meta) error {
 
 func renderCSV(w io.Writer, results []scanner.Result, meta Meta) error {
 	cw := csv.NewWriter(w)
-	header := []string{"symbol", "base", "category", "market_cap", "market_cap_rank", "tier", "price", "change_24h_pct", "quote_volume_24h", "bias", "confirmations", "score"}
+	header := []string{"symbol", "base", "category", "market_cap", "market_cap_rank", "tier", "listed_at", "age", "price", "change_24h_pct", "quote_volume_24h", "bias", "confirmations", "score"}
 	for _, iv := range meta.Intervals {
 		header = append(header, iv+"_rsi", iv+"_mfi", iv+"_signal")
 	}
@@ -104,6 +104,8 @@ func renderCSV(w io.Writer, results []scanner.Result, meta Meta) error {
 			strconv.FormatFloat(r.MarketCap, 'f', 0, 64),
 			strconv.Itoa(r.MarketCapRank),
 			r.Tier.String(),
+			formatDate(r.ListedAt),
+			r.Age.String(),
 			strconv.FormatFloat(r.Price, 'f', -1, 64),
 			strconv.FormatFloat(r.ChangePct, 'f', 2, 64),
 			strconv.FormatFloat(r.QuoteVolume, 'f', 0, 64),
@@ -153,7 +155,7 @@ func renderTable(w io.Writer, results []scanner.Result, meta Meta) error {
 	}
 
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	head := []string{"#", "PAIR", "SECTOR", "MCAP", "TIER", "PRICE", "24H%", "VOL24H", "BIAS", "HITS"}
+	head := []string{"#", "PAIR", "SECTOR", "MCAP", "TIER", "LISTED", "AGE", "PRICE", "24H%", "VOL24H", "BIAS", "HITS"}
 	for _, iv := range meta.Intervals {
 		head = append(head, iv+" RSI/MFI")
 	}
@@ -167,6 +169,8 @@ func renderTable(w io.Writer, results []scanner.Result, meta Meta) error {
 			r.Category.String(),
 			formatMarketCap(r.MarketCap),
 			r.Tier.String(),
+			formatDate(r.ListedAt),
+			r.Age.String(),
 			formatPrice(r.Price),
 			fmt.Sprintf("%+.2f", r.ChangePct),
 			formatVolume(r.QuoteVolume),
@@ -226,6 +230,13 @@ func formatPrice(p float64) string {
 	default:
 		return strconv.FormatFloat(p, 'f', 8, 64)
 	}
+}
+
+func formatDate(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.UTC().Format("2006-01-02")
 }
 
 func formatMarketCap(v float64) string {

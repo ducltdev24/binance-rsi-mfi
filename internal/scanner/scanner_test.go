@@ -8,12 +8,14 @@ import (
 	"net/http/httptest"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/ducltdev24/binance-rsi-mfi/internal/binance"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/category"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/indicator"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/listing"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/marketcap"
 )
 
@@ -44,7 +46,14 @@ func fakeBinance(t *testing.T) *httptest.Server {
 		})
 	})
 	mux.HandleFunc("/api/v3/klines", func(w http.ResponseWriter, r *http.Request) {
-		symbol := r.URL.Query().Get("symbol")
+		q := r.URL.Query()
+		symbol := q.Get("symbol")
+
+		// A limit of 1 from the epoch is the listing-date probe.
+		if q.Get("limit") == "1" && q.Get("startTime") == "1" {
+			writeJSON(t, w, [][]any{oneKlineAt(listingDates[symbol])})
+			return
+		}
 		// A freshly listed pair returns only a handful of candles.
 		if strings.HasPrefix(symbol, "NEW") {
 			writeJSON(t, w, buildKlines(5, false))
@@ -66,6 +75,19 @@ type SymbolInfoJSON struct {
 	BaseAsset            string `json:"baseAsset"`
 	QuoteAsset           string `json:"quoteAsset"`
 	IsSpotTradingAllowed bool   `json:"isSpotTradingAllowed"`
+}
+
+// listingDates drives the fake server's listing-date probe. RISE is an old
+// pair, FALL is a year old and NEW was listed days ago.
+var listingDates = map[string]time.Time{
+	"RISEUSDT": time.Now().AddDate(-5, 0, 0),
+	"FALLUSDT": time.Now().AddDate(0, 0, -200),
+	"NEWUSDT":  time.Now().AddDate(0, 0, -3),
+}
+
+func oneKlineAt(at time.Time) []any {
+	ms := at.UnixMilli()
+	return []any{ms, "1", "1", "1", "1", "1", ms + 86_399_999, "1", 1, "1", "1", "0"}
 }
 
 func buildKlines(n int, rising bool) [][]any {
@@ -353,6 +375,141 @@ func TestMarketCapEnrichmentAndFilters(t *testing.T) {
 	})
 }
 
+// memListings is an in-memory ListingCache that counts how often it is used.
+type memListings struct {
+	mu    sync.Mutex
+	data  map[string]time.Time
+	loads int
+	saves int
+}
+
+func newMemListings() *memListings {
+	return &memListings{data: map[string]time.Time{}}
+}
+
+func (m *memListings) LoadListings(context.Context) (map[string]time.Time, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.loads++
+	out := make(map[string]time.Time, len(m.data))
+	for k, v := range m.data {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (m *memListings) SaveListings(_ context.Context, listed map[string]time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.saves++
+	for k, v := range listed {
+		m.data[k] = v
+	}
+	return nil
+}
+
+func TestListingAgeResolutionAndFilters(t *testing.T) {
+	t.Run("dates are resolved and classified", func(t *testing.T) {
+		cache := newMemListings()
+		cfg := testConfig()
+		cfg.Listings = cache
+		sc := newTestScanner(t, cfg)
+
+		markets, err := sc.Markets(context.Background())
+		if err != nil {
+			t.Fatalf("Markets: %v", err)
+		}
+		got := map[string]listing.Class{}
+		for _, m := range markets {
+			got[m.Symbol] = m.Age
+			if m.ListedAt.IsZero() {
+				t.Errorf("%s: listing date not resolved", m.Symbol)
+			}
+		}
+		want := map[string]listing.Class{
+			"RISEUSDT": listing.Veteran,
+			"FALLUSDT": listing.Recent,
+			"NEWUSDT":  listing.New,
+		}
+		for sym, class := range want {
+			if got[sym] != class {
+				t.Errorf("%s: got age %q, want %q", sym, got[sym], class)
+			}
+		}
+		if cache.saves != 1 {
+			t.Errorf("resolved dates should be cached once, saves=%d", cache.saves)
+		}
+	})
+
+	t.Run("a warm cache asks Binance for nothing", func(t *testing.T) {
+		cache := newMemListings()
+		cfg := testConfig()
+		cfg.Listings = cache
+		sc := newTestScanner(t, cfg)
+		ctx := context.Background()
+
+		if _, err := sc.Markets(ctx); err != nil {
+			t.Fatalf("first Markets: %v", err)
+		}
+		if _, err := sc.Markets(ctx); err != nil {
+			t.Fatalf("second Markets: %v", err)
+		}
+		if cache.saves != 1 {
+			t.Errorf("second pass refetched listing dates: saves=%d, want 1", cache.saves)
+		}
+	})
+
+	t.Run("age filter", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Listings = newMemListings()
+		cfg.AgeClasses = []listing.Class{listing.New}
+		sc := newTestScanner(t, cfg)
+
+		markets, err := sc.Markets(context.Background())
+		if err != nil {
+			t.Fatalf("Markets: %v", err)
+		}
+		if len(markets) != 1 || markets[0].Symbol != "NEWUSDT" {
+			t.Fatalf("got %+v, want only NEWUSDT", markets)
+		}
+	})
+
+	t.Run("listed-after boundary", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Listings = newMemListings()
+		cfg.ListedAfter = time.Now().AddDate(-1, 0, 0)
+		sc := newTestScanner(t, cfg)
+
+		markets, err := sc.Markets(context.Background())
+		if err != nil {
+			t.Fatalf("Markets: %v", err)
+		}
+		for _, m := range markets {
+			if m.Symbol == "RISEUSDT" {
+				t.Error("a five year old pair should not pass listed-after one year ago")
+			}
+		}
+		if len(markets) != 2 {
+			t.Errorf("got %d pairs, want FALLUSDT and NEWUSDT", len(markets))
+		}
+	})
+
+	t.Run("no listing work without a cache or a filter", func(t *testing.T) {
+		cfg := testConfig() // no Listings, no age filter, default sort
+		sc := newTestScanner(t, cfg)
+
+		markets, err := sc.Markets(context.Background())
+		if err != nil {
+			t.Fatalf("Markets: %v", err)
+		}
+		for _, m := range markets {
+			if !m.ListedAt.IsZero() || m.Age != listing.UnknownAge {
+				t.Errorf("%s: listing data resolved when nothing asked for it", m.Symbol)
+			}
+		}
+	})
+}
+
 func TestSortModes(t *testing.T) {
 	platform := Result{
 		Market:        Market{Symbol: "SOLUSDT", Category: category.Platform, QuoteVolume: 10},
@@ -379,6 +536,18 @@ func TestSortModes(t *testing.T) {
 		sortResults(rs, SortCategory)
 		want := []string{"ADAUSDT", "SOLUSDT", "PEPEUSDT"}
 		assertOrder(t, rs, want)
+	})
+
+	t.Run("listed ranks newest first, undated last", func(t *testing.T) {
+		fresh := platform
+		fresh.ListedAt = time.Now().AddDate(0, 0, -10)
+		old := otherPlatform
+		old.ListedAt = time.Now().AddDate(-4, 0, 0)
+		undated := meme // ListedAt stays zero
+
+		rs := []Result{old, undated, fresh}
+		sortResults(rs, SortListed)
+		assertOrder(t, rs, []string{"SOLUSDT", "ADAUSDT", "PEPEUSDT"})
 	})
 
 	t.Run("mcap ranks by market cap", func(t *testing.T) {

@@ -74,11 +74,25 @@
     </div>
 
     <div class="field">
+      <label for="age">Tuổi niêm yết</label>
+      <select id="age">
+        <option value="" selected>Tất cả</option>
+        <option value="new">Mới — dưới 3 tháng</option>
+        <option value="recent">Gần đây — 3 đến 12 tháng</option>
+        <option value="new,recent">Coin mới (dưới 1 năm)</option>
+        <option value="established">Ổn định — 1 đến 3 năm</option>
+        <option value="veteran">Lâu năm — trên 3 năm</option>
+        <option value="established,veteran">Coin cũ (trên 1 năm)</option>
+      </select>
+    </div>
+
+    <div class="field">
       <label for="sort">Ưu tiên</label>
       <select id="sort">
         <option value="signal" selected>Tín hiệu mạnh trước</option>
         <option value="category">Coin nền tảng lên đầu</option>
         <option value="mcap">Vốn hoá lớn lên đầu</option>
+        <option value="listed">Niêm yết mới nhất lên đầu</option>
       </select>
     </div>
 

@@ -36,6 +36,7 @@ function params() {
   q.set('sort', $('sort').value);
   if ($('category').value) q.set('category', $('category').value);
   if ($('tier').value) q.set('tier', $('tier').value);
+  if ($('age').value) q.set('age', $('age').value);
   q.set('min_confirm', $('minConfirm').value);
   q.set('min_volume', $('minVolume').value);
   q.set('top', $('top').value);
@@ -181,11 +182,20 @@ const TIER_LABELS = {
   unknown: 'Không rõ',
 };
 
+const AGE_LABELS = {
+  new: 'Mới niêm yết (dưới 3 tháng)',
+  recent: 'Gần đây (3–12 tháng)',
+  established: 'Ổn định (1–3 năm)',
+  veteran: 'Lâu năm (trên 3 năm)',
+  unknown: 'Chưa rõ',
+};
+
 const COLUMNS = [
   { key: '_rank', label: '#', sortable: false },
   { key: 'symbol', label: 'Cặp', sortable: true },
   { key: 'category', label: 'Nhóm', sortable: true },
   { key: 'market_cap', label: 'Vốn hoá', sortable: true, num: true },
+  { key: 'listed_at', label: 'Niêm yết', sortable: true },
   { key: 'price', label: 'Giá', sortable: true, num: true },
   { key: 'change_pct_24h', label: '24h %', sortable: true, num: true },
   { key: 'quote_volume_24h', label: 'Vol 24h', sortable: true, num: true },
@@ -260,6 +270,15 @@ function renderBody(results, ivs) {
       mcap.title = 'Không có dữ liệu vốn hoá (cổ phiếu token hoá hoặc coin ngoài top 2000)';
     }
     tr.appendChild(mcap);
+
+    const listed = td(formatListed(r.listed_at), 'num listed');
+    if (r.age && r.age !== 'unknown') {
+      listed.title = AGE_LABELS[r.age] || r.age;
+      listed.classList.add('age-' + r.age);
+    } else {
+      listed.title = 'Chưa lấy ngày niêm yết (cần MySQL hoặc bộ lọc tuổi)';
+    }
+    tr.appendChild(listed);
 
     tr.appendChild(td(formatPrice(r.price), 'num'));
 
@@ -343,6 +362,13 @@ function formatPrice(p) {
   if (p >= 1) return p.toFixed(4);
   if (p >= 0.01) return p.toFixed(5);
   return p.toFixed(8);
+}
+
+function formatListed(iso) {
+  if (!iso) return '–';
+  const d = new Date(iso);
+  if (isNaN(d)) return '–';
+  return d.toISOString().slice(0, 10);
 }
 
 function formatMarketCap(v) {

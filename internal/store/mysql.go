@@ -69,6 +69,14 @@ var schema = []string{
 		"PRIMARY KEY (symbol, interval_name, open_time)" +
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
 
+	// A pair's first candle never moves, so these rows never need refreshing.
+	"CREATE TABLE IF NOT EXISTS listings (" +
+		"symbol VARCHAR(32) NOT NULL," +
+		"listed_at BIGINT NOT NULL," +
+		"resolved_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP," +
+		"PRIMARY KEY (symbol)" +
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+
 	"CREATE TABLE IF NOT EXISTS market_caps (" +
 		"asset VARCHAR(32) NOT NULL," +
 		"coin_id VARCHAR(96) NOT NULL," +
@@ -186,6 +194,68 @@ func (d *DB) saveKlineBatch(ctx context.Context, symbol, interval string, klines
 
 	if _, err := d.db.ExecContext(ctx, q, args...); err != nil {
 		return fmt.Errorf("store: save klines %s %s: %w", symbol, interval, err)
+	}
+	return nil
+}
+
+// LoadListings returns every cached listing date keyed by symbol.
+func (d *DB) LoadListings(ctx context.Context) (map[string]time.Time, error) {
+	rows, err := d.db.QueryContext(ctx, "SELECT symbol, listed_at FROM listings")
+	if err != nil {
+		return nil, fmt.Errorf("store: load listings: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]time.Time, 1024)
+	for rows.Next() {
+		var symbol string
+		var ms int64
+		if err := rows.Scan(&symbol, &ms); err != nil {
+			return nil, fmt.Errorf("store: scan listing: %w", err)
+		}
+		out[symbol] = time.UnixMilli(ms).UTC()
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: load listings: %w", err)
+	}
+	return out, nil
+}
+
+// SaveListings stores newly resolved listing dates.
+func (d *DB) SaveListings(ctx context.Context, listed map[string]time.Time) error {
+	symbols := make([]string, 0, len(listed))
+	for symbol := range listed {
+		symbols = append(symbols, symbol)
+	}
+	sort.Strings(symbols)
+
+	for start := 0; start < len(symbols); start += batchSize {
+		end := start + batchSize
+		if end > len(symbols) {
+			end = len(symbols)
+		}
+		if err := d.saveListingBatch(ctx, symbols[start:end], listed); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *DB) saveListingBatch(ctx context.Context, symbols []string, listed map[string]time.Time) error {
+	if len(symbols) == 0 {
+		return nil
+	}
+	placeholders := make([]string, 0, len(symbols))
+	args := make([]any, 0, len(symbols)*2)
+	for _, symbol := range symbols {
+		placeholders = append(placeholders, "(?,?)")
+		args = append(args, symbol, listed[symbol].UnixMilli())
+	}
+
+	q := "INSERT INTO listings (symbol, listed_at) VALUES " + strings.Join(placeholders, ",") +
+		" ON DUPLICATE KEY UPDATE listed_at=VALUES(listed_at)"
+	if _, err := d.db.ExecContext(ctx, q, args...); err != nil {
+		return fmt.Errorf("store: save listings: %w", err)
 	}
 	return nil
 }
@@ -344,6 +414,7 @@ type Stats struct {
 	Pairs      int64
 	Runs       int64
 	MarketCaps int64
+	Listings   int64
 }
 
 // Stats counts the cached rows.
@@ -357,6 +428,9 @@ func (d *DB) Stats(ctx context.Context) (Stats, error) {
 		return s, fmt.Errorf("store: stats: %w", err)
 	}
 	if err := d.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM market_caps").Scan(&s.MarketCaps); err != nil {
+		return s, fmt.Errorf("store: stats: %w", err)
+	}
+	if err := d.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM listings").Scan(&s.Listings); err != nil {
 		return s, fmt.Errorf("store: stats: %w", err)
 	}
 	return s, nil

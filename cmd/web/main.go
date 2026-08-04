@@ -24,6 +24,7 @@ import (
 	"github.com/ducltdev24/binance-rsi-mfi/internal/binance"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/category"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/indicator"
+	"github.com/ducltdev24/binance-rsi-mfi/internal/listing"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/marketcap"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/report"
 	"github.com/ducltdev24/binance-rsi-mfi/internal/scanner"
@@ -151,6 +152,17 @@ type server struct {
 	mcapMu     sync.RWMutex
 	mcaps      map[string]marketcap.Info
 	mcapsAt    time.Time
+}
+
+// listingStore exposes the store as an interface, or nil when MySQL is not
+// configured. Assigning a nil *store.DB straight to the interface field would
+// yield a non-nil interface wrapping a nil pointer, and the scanner would then
+// try to use it.
+func (s *server) listingStore() scanner.ListingCache {
+	if s.store == nil {
+		return nil
+	}
+	return s.store
 }
 
 // marketCaps returns the current snapshot, safe to read concurrently.
@@ -465,6 +477,7 @@ func (s *server) configFrom(q map[string][]string) (scanner.Config, error) {
 		Workers:          s.workers,
 		MinConfirm:       1,
 		MarketCaps:       s.marketCaps(),
+		Listings:         s.listingStore(),
 	}
 
 	if v := get("quote"); v != "" {
@@ -533,6 +546,30 @@ func (s *server) configFrom(q map[string][]string) (scanner.Config, error) {
 			return cfg, err
 		}
 		cfg.Tiers = tiers
+	}
+	if v := get("age"); v != "" {
+		ages, err := listing.ParseList(v)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.AgeClasses = ages
+	}
+	for _, f := range []struct {
+		name string
+		set  func(time.Time)
+	}{
+		{"listed_after", func(t time.Time) { cfg.ListedAfter = t }},
+		{"listed_before", func(t time.Time) { cfg.ListedBefore = t }},
+	} {
+		raw := get(f.name)
+		if raw == "" {
+			continue
+		}
+		t, err := listing.ParseDate(raw)
+		if err != nil {
+			return cfg, err
+		}
+		f.set(t)
 	}
 	if v := get("sort"); v != "" {
 		mode, err := scanner.ParseSortMode(v)
